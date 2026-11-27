@@ -38,7 +38,7 @@
     "html-validate": "11.21.1",
     "playwright": "1.65.1",
     "standard": "17.1.2",
-    "teddy": "2.3.3",
+    "teddy": "2.3.4",
     "terser-webpack-plugin": "5.6.1",
     "webpack": "5.113.0",
     "webpack-cli": "7.3.1"
