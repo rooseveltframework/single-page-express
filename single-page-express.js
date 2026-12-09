@@ -1,6 +1,6 @@
 const pathToRegexpMatch = require('path-to-regexp').match // route parser for express 5+
 const pathToRegexpMatchExpress4 = require('path-to-regexp-express4') // route parser for express 4; express 3 and below are not supported
-const parser = new window.DOMParser() // used by the default render method
+let parser // used by the default render method; created on first use, so that requiring the module where there is no DOM, such as from routes shared with the server, does not throw
 
 // the visually hidden live region the default render method uses to announce page changes to screen readers
 const ariaLiveRegionId = 'singlePageExpressDefaultRenderMethodAriaLiveRegion'
@@ -49,18 +49,61 @@ const httpVerbs = [
 
 const matcherCache = new Map() // compiled matchers, keyed by the pattern plus the settings it was compiled with
 
+// decodes a captured param as express does, leaving one that isn't valid percent encoding as it was rather than throwing
+function decodeParam (value) {
+  if (typeof value !== 'string' || !value.includes('%')) return value
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+// true if the argument is a path a route or middleware can be registered at: a string, a regular expression, or an array of them
+function isPathArgument (arg) {
+  if (typeof arg === 'string' || arg instanceof RegExp) return true
+  return Array.isArray(arg) && arg.length > 0 && arg.every(item => typeof item === 'string' || item instanceof RegExp)
+}
+
 // compiles a route pattern into a function that tests a path, returning the portion of it that matched plus any params captured, or false
 function compileMatcher (path, { sensitive, strict, end, expressVersion }) {
-  const cacheKey = `${expressVersion}|${sensitive ? 1 : 0}|${strict ? 1 : 0}|${end ? 1 : 0}|${path}`
+  // an array of paths matches whichever of them matches first
+  if (Array.isArray(path)) {
+    const matchers = path.map(item => compileMatcher(item, { sensitive, strict, end, expressVersion }))
+    return (pathname) => {
+      for (const matcher of matchers) {
+        const match = matcher(pathname)
+        if (match) return match
+      }
+      return false
+    }
+  }
+
+  const cacheKey = `${expressVersion}|${sensitive ? 1 : 0}|${strict ? 1 : 0}|${end ? 1 : 0}|${path instanceof RegExp ? 'regexp:' : ''}${path}`
   const cached = matcherCache.get(cacheKey)
   if (cached) return cached
 
   let matcher
-  if (!end && (path === '/' || path === '')) {
+  if (path instanceof RegExp) {
+    // a regular expression is used as it is, as express does; its capture groups become params named by their position, along with any named groups
+    matcher = (pathname) => {
+      path.lastIndex = 0
+      const result = path.exec(pathname)
+      if (!result || result.index !== 0) return false
+      const params = {}
+      for (let index = 1; index < result.length; index++) {
+        if (result[index] !== undefined) params[index - 1] = decodeParam(result[index])
+      }
+      for (const [name, value] of Object.entries(result.groups || {})) {
+        if (value !== undefined) params[name] = decodeParam(value)
+      }
+      return { path: result[0], params }
+    }
+  } else if (!end && (path === '/' || path === '')) {
     matcher = () => ({ path: '', params: {} }) // middleware mounted at the root matches every path; the express 5 parser does not treat `/` as a prefix on its own
-  } else if (expressVersion === 5) {
+  } else if (expressVersion >= 5) {
     try {
-      const match = pathToRegexpMatch(path, { sensitive, end, trailing: !strict }) // the newer version of path-to-regexp returns a matching function
+      const match = pathToRegexpMatch(path, { sensitive, end, trailing: !strict, decode: decodeParam }) // the newer version of path-to-regexp returns a matching function
       matcher = (pathname) => match(pathname)
     } catch (error) {
       console.error(`single-page-express: failed to register the route '${path}' because it could not be parsed.`)
@@ -77,7 +120,7 @@ function compileMatcher (path, { sensitive, strict, end, expressVersion }) {
       if (!result) return false
       const params = {}
       for (const [index, key] of keys.entries()) {
-        if (result[index + 1] !== undefined) params[key.name] = result[index + 1]
+        if (result[index + 1] !== undefined) params[key.name] = decodeParam(result[index + 1]) // express 4 decodes params too
       }
       return { path: result[0], params }
     }
@@ -85,6 +128,28 @@ function compileMatcher (path, { sensitive, strict, end, expressVersion }) {
 
   matcherCache.set(cacheKey, matcher)
   return matcher
+}
+
+// turns form or query string entries into an object, as express's body and query parsers do: a key that appears more than once gets an array of its values
+function entriesToObject (entries) {
+  const result = {}
+  for (const [key, value] of entries) {
+    if (key === '__proto__') continue
+    if (!Object.prototype.hasOwnProperty.call(result, key)) result[key] = value
+    else if (Array.isArray(result[key])) result[key].push(value)
+    else result[key] = [result[key], value]
+  }
+  return result
+}
+
+// resolves a route, link or form action to a url the way the browser resolves a link, except for a path from the root, such as `/page` but not `//host/page`, which is taken from the root of the origin
+//
+// on a page loaded from a file on windows, the url standard keeps the drive letter when it resolves a path from the root, so `/page` becomes `/C:/page`, which no route matches
+function resolveRoute (route) {
+  const value = '' + route
+  const base = new URL(document.baseURI)
+  if (value.startsWith('/') && !value.startsWith('//')) return new URL(value, base.protocol + '//' + base.host + '/')
+  return new URL(value, base)
 }
 
 // true if the handler is a router or an app rather than a plain middleware function
@@ -97,6 +162,13 @@ function flattenHandlers (args) {
   return args.flat(Infinity).filter(handler => typeof handler === 'function' || isRouterLike(handler))
 }
 
+// express identifies error handling middleware and route handlers by their arity; see https://expressjs.com/en/guide/error-handling.html
+function isErrorHandler (handle) {
+  return typeof handle === 'function' && handle.length === 4
+}
+
+let nextRouteId = 0 // every call that registers a route gets an id, which its handlers share, so next('route') can skip the rest of them
+
 // creates a router: an ordered stack of middleware and route layers that a request gets walked through; see https://expressjs.com/en/5x/api.html#router
 function createRouter (routerOptions = {}) {
   const router = {}
@@ -106,31 +178,23 @@ function createRouter (routerOptions = {}) {
   router.routerOptions = routerOptions
 
   // registers one or more handlers for a path and method; a method of null matches every method, as app.all does
-  function addRoute (method, path, args) {
+  function addRoute (method, path, args, routeId = nextRouteId++) {
     const handlers = flattenHandlers(args)
     if (!handlers.length) {
       console.error(`single-page-express: no handler function was supplied for the route '${path}'.`)
       return
     }
-    for (const handle of handlers) router.stack.push({ kind: 'route', method, path, handle })
+    for (const handle of handlers) router.stack.push({ kind: 'route', routeId, method, path, handle, isErrorHandler: isErrorHandler(handle) })
   }
 
   router.use = (...args) => {
-    const path = typeof args[0] === 'string' ? args.shift() : '/'
+    const path = isPathArgument(args[0]) ? args.shift() : '/'
     const handlers = flattenHandlers(args)
     if (!handlers.length) {
       console.error(`single-page-express: no middleware function was supplied to use('${path}').`)
       return router
     }
-    for (const handle of handlers) {
-      router.stack.push({
-        kind: 'middleware',
-        path,
-        handle,
-        // express identifies error handling middleware by its arity; see https://expressjs.com/en/guide/error-handling.html
-        isErrorHandler: typeof handle === 'function' && handle.length === 4
-      })
-    }
+    for (const handle of handlers) router.stack.push({ kind: 'middleware', path, handle, isErrorHandler: isErrorHandler(handle) })
     return router
   }
 
@@ -139,11 +203,13 @@ function createRouter (routerOptions = {}) {
     router[verb] = (path, ...handlers) => { addRoute(verb, path, handlers); return router }
   }
 
+  // every handler registered through one route object is skipped together by next('route'), as if they had been registered in one call
   router.route = (path) => {
     const route = { path }
-    route.all = (...handlers) => { addRoute(null, path, handlers); return route }
+    const routeId = nextRouteId++
+    route.all = (...handlers) => { addRoute(null, path, handlers, routeId); return route }
     for (const verb of httpVerbs) {
-      route[verb] = (...handlers) => { addRoute(verb, path, handlers); return route }
+      route[verb] = (...handlers) => { addRoute(verb, path, handlers, routeId); return route }
     }
     return route
   }
@@ -167,6 +233,7 @@ function routerHandlesRequest (router, pathname, method, settings) {
   const routerSettings = routerSettingsFor(router, settings)
   for (const layer of router.stack) {
     if (layer.kind === 'route') {
+      if (layer.isErrorHandler) continue // an error handler only runs for a request something else is already handling
       if (layer.method !== null && layer.method !== method) continue
       if (compileMatcher(layer.path, { ...routerSettings, end: true })(pathname)) return true
     } else if (isRouterLike(layer.handle)) {
@@ -194,143 +261,165 @@ function remainingPath (pathname, consumed) {
   return rest.startsWith('/') ? rest : '/' + rest
 }
 
-// invokes one handler and resolves with what the router should do next; express advances the stack only when next() is called, so a handler that returns without calling it has handled the request
-function invokeHandler (handle, req, res, error) {
-  return new Promise((resolve) => {
-    let advanced = false
-    const next = (nextError) => {
-      if (advanced) return
-      advanced = true
-      resolve({ advance: true, error: nextError === 'route' || nextError === 'router' ? null : nextError, skip: nextError })
+// calls a handler or param callback with a next() that only works once
+//
+// as in express, the stack only moves on when next() is called, whenever that is, so a handler can call it from a timer or a callback. one that returns without having called it, or whose promise settles without it, has gone quiet: quiet() is called, which lets whatever is awaiting the request carry on, but a next() that comes later still carries on down the stack
+function invokeHandler (handle, args, next, quiet) {
+  let advanced = false
+  const once = (value) => {
+    if (advanced) return
+    advanced = true
+    next(value)
+  }
+  let result
+  try {
+    result = handle(...args, once)
+  } catch (thrown) {
+    if (!advanced) once(thrown)
+    else console.error(thrown) // (it threw after handing off, so there's nowhere left to send it)
+    return
+  }
+  if (result && typeof result.then === 'function') {
+    result.then(
+      () => { if (!advanced) quiet() },
+      (thrown) => { if (!advanced) once(thrown) }
+    )
+  } else if (!advanced) quiet()
+}
+
+// walks a request through a router's stack the way express does, calling done with the error still in flight, if any, once the stack is exhausted
+function dispatchRouter (router, req, res, settings, state, done) {
+  const routerSettings = routerSettingsFor(router, settings)
+  const layers = router.stack
+  let index = 0
+  let skipRouteId = null
+
+  const next = (value, fromLayer) => {
+    if (value === 'router') return done(null) // next('router') leaves this router entirely
+    let error = value || null
+    if (value === 'route') {
+      error = null
+      if (fromLayer?.kind === 'route') skipRouteId = fromLayer.routeId // next('route') skips the rest of this route's handlers
     }
-    let result
-    try {
-      result = error ? handle(error, req, res, next) : handle(req, res, next)
-    } catch (thrown) {
-      if (!advanced) {
-        advanced = true
-        resolve({ advance: true, error: thrown })
+
+    while (index < layers.length) {
+      const layer = layers[index++]
+      const isRoute = layer.kind === 'route'
+      const mounted = !isRoute && isRouterLike(layer.handle)
+
+      if (isRoute && layer.routeId === skipRouteId) continue
+
+      // while an error is in flight only error handlers run, and routers and apps mounted here, which get the chance to handle it with their own; the rest of the time error handlers are skipped
+      if (error ? !(layer.isErrorHandler || mounted) : layer.isErrorHandler) continue
+
+      if (isRoute && layer.method !== null && layer.method !== req.method) continue
+
+      const match = compileMatcher(layer.path, { ...routerSettings, end: isRoute })(state.pathname)
+      if (!match) continue
+
+      // params captured by a mount path stay visible to everything mounted beneath it, as express does
+      const params = { ...state.params, ...match.params }
+
+      if (mounted) {
+        const previousBaseUrl = req.baseUrl
+        const previousUrl = req.url
+        req.baseUrl = state.baseUrl + match.path
+        req.url = remainingPath(state.pathname, match.path)
+        dispatchRouter(layer.handle.router || layer.handle, req, res, settings, {
+          pathname: req.url,
+          baseUrl: req.baseUrl,
+          params,
+          error,
+          quiet: state.quiet
+        }, (childError) => {
+          req.baseUrl = previousBaseUrl
+          req.url = previousUrl
+          next(childError)
+        })
+        return
       }
+
+      req.params = params
+      req.baseUrl = state.baseUrl
+      const handlerNext = (nextValue) => next(nextValue, layer)
+      const invoke = () => invokeHandler(layer.handle, error ? [error, req, res] : [req, res], handlerNext, state.quiet)
+      if (isRoute) {
+        req.route = { path: layer.path, methods: layer.method === null ? { _all: true } : { [layer.method]: true } }
+        runParamCallbacks(router, req, res, state.quiet, (paramValue) => paramValue ? handlerNext(paramValue) : invoke())
+      } else invoke()
       return
     }
-    if (result && typeof result.then === 'function') {
-      result.then(
-        () => { if (!advanced) { advanced = true; resolve({ advance: false }) } },
-        (thrown) => { if (!advanced) { advanced = true; resolve({ advance: true, error: thrown }) } }
-      )
-    } else if (!advanced) {
-      advanced = true
-      resolve({ advance: false })
+
+    done(error)
+  }
+
+  next(state.error)
+}
+
+// walks a request through the whole stack; resolves with the error nothing handled, if any, once the stack is exhausted or a handler has gone quiet without calling next(). anything that goes wrong after that is reported to the console, since nothing is waiting for it any longer
+function dispatchRequest (router, req, res, settings, pathname) {
+  return new Promise((resolve) => {
+    let settled = false
+    const settle = (error) => {
+      if (!settled) {
+        settled = true
+        resolve(error || null)
+      } else if (error) {
+        console.error('single-page-express: unhandled error in a route or middleware:')
+        console.error(error)
+      }
     }
+    dispatchRouter(router, req, res, settings, { pathname, baseUrl: '', params: {}, error: null, quiet: () => settle(null) }, settle)
   })
 }
 
-// walks a router's stack for a request; resolves with the error still in flight, if any, once the stack is exhausted or a handler has handled the request
-async function dispatchRouter (router, req, res, settings, state) {
-  const routerSettings = routerSettingsFor(router, settings)
-  const layers = router.stack
-  let error = state.error
-
-  for (let index = 0; index < layers.length; index++) {
-    const layer = layers[index]
-    const isRoute = layer.kind === 'route'
-
-    // while an error is in flight only error handling middleware runs; the rest of the time it is skipped
-    if (error && (isRoute || !layer.isErrorHandler)) continue
-    if (!error && layer.isErrorHandler) continue
-
-    if (isRoute && layer.method !== null && layer.method !== req.method) continue
-
-    const match = compileMatcher(layer.path, { ...routerSettings, end: isRoute })(state.pathname)
-    if (!match) continue
-
-    // params captured by a mount path stay visible to everything mounted beneath it, as express does
-    const params = { ...state.params, ...match.params }
-
-    if (isRouterLike(layer.handle)) {
-      const mounted = layer.handle.router || layer.handle
-      const consumed = match.path
-      const previousBaseUrl = req.baseUrl
-      const previousUrl = req.url
-      req.baseUrl = state.baseUrl + consumed
-      req.url = remainingPath(state.pathname, consumed)
-      error = await dispatchRouter(mounted, req, res, settings, {
-        pathname: req.url,
-        baseUrl: req.baseUrl,
-        params,
-        error,
-        handled: state.handled
-      })
-      req.baseUrl = previousBaseUrl
-      req.url = previousUrl
-      if (state.handled.done) return error
-      continue
-    }
-
-    req.params = params
-    req.baseUrl = state.baseUrl
-    if (isRoute) {
-      req.route = { path: layer.path, methods: layer.method === null ? { _all: true } : { [layer.method]: true } }
-      const paramError = await runParamCallbacks(router, req, res, settings)
-      if (paramError) { error = paramError; continue }
-    }
-
-    const outcome = await invokeHandler(layer.handle, req, res, error)
-    if (!outcome.advance) { // the handler did not call next(), so it has handled the request
-      state.handled.done = true
-      return null
-    }
-    error = outcome.error || null
-    if (outcome.skip === 'router') return error // next('router') leaves this router entirely
-  }
-
-  return error
-}
-
-// runs the callbacks registered with router.param() for whichever params this request captured, once per request per param
-async function runParamCallbacks (router, req, res, settings) {
+// runs the callbacks registered with router.param() for whichever params this request captured, once per request per param, then calls done with whatever the last of them passed to next()
+function runParamCallbacks (router, req, res, quiet, done) {
   const callbacks = router.paramCallbacks
-  if (!callbacks || !req.params) return null
-  for (const name of Object.keys(req.params)) {
-    const registered = callbacks[name]
-    if (!registered) continue
-    if (req.singlePageExpressCalledParams.has(router)) {
-      if (req.singlePageExpressCalledParams.get(router).has(name)) continue
-    } else req.singlePageExpressCalledParams.set(router, new Set())
-    req.singlePageExpressCalledParams.get(router).add(name)
-    for (const callback of registered) {
-      const value = req.params[name]
-      const outcome = await new Promise((resolve) => {
-        let advanced = false
-        const next = (nextError) => { if (!advanced) { advanced = true; resolve({ error: nextError }) } }
-        let result
-        try {
-          result = callback(req, res, next, value, name)
-        } catch (thrown) {
-          if (!advanced) { advanced = true; resolve({ error: thrown }) }
-          return
-        }
-        if (result && typeof result.then === 'function') {
-          result.then(
-            () => { if (!advanced) { advanced = true; resolve({ error: null }) } },
-            (thrown) => { if (!advanced) { advanced = true; resolve({ error: thrown }) } }
-          )
-        } else if (!advanced) { advanced = true; resolve({ error: null }) }
-      })
-      if (outcome.error) return outcome.error
+  const pending = []
+  if (callbacks && req.params) {
+    for (const name of Object.keys(req.params)) {
+      const registered = callbacks[name]
+      if (!registered) continue
+      if (!req.singlePageExpressCalledParams.has(router)) req.singlePageExpressCalledParams.set(router, new Set())
+      const called = req.singlePageExpressCalledParams.get(router)
+      if (called.has(name)) continue
+      called.add(name)
+      for (const callback of registered) pending.push({ callback, name })
     }
   }
-  return null
+
+  let index = 0
+  const step = (value) => {
+    if (value) return done(value)
+    if (index >= pending.length) return done(null)
+    const { callback, name } = pending[index++]
+    let advanced = false
+    const once = (nextValue) => {
+      if (advanced) return
+      advanced = true
+      step(nextValue)
+    }
+    let result
+    try {
+      result = callback(req, res, once, req.params[name], name)
+    } catch (thrown) {
+      once(thrown)
+      return
+    }
+    if (result && typeof result.then === 'function') result.then(() => once(null), (thrown) => once(thrown)) // an async callback that settles has finished, whether or not it called next()
+    else if (!advanced) quiet() // otherwise, as in express, the request waits for next()
+  }
+  step(null)
 }
 
 // #endregion
 
-function singlePageExpress (options) {
+function singlePageExpress (options = {}) {
   // #region constructor params and top-level variable declarations
   const app = {} // instance of the router app
-  app.expressVersion = options.expressVersion // which version of the express api to target
-  if (app.expressVersion !== 5 && (parseInt(app.expressVersion) <= 4)) app.expressVersion = 4 // permit express 4 and 5+
-  if (!app.expressVersion) app.expressVersion = 5 // default to express 5
+  const requestedExpressVersion = parseInt(options.expressVersion) // which version of the express api to target, which may be supplied as a string
+  app.expressVersion = Number.isNaN(requestedExpressVersion) ? 5 : requestedExpressVersion <= 4 ? 4 : requestedExpressVersion // permit express 4 and 5+, defaulting to express 5
   app.appVars = {} // for app.set() / app.get()
   app.templatingEngine = options.templatingEngine // which templating engine to use
   app.templates = options.templates // templates to render
@@ -369,7 +458,16 @@ function singlePageExpress (options) {
   app.historyMode = ['browser', 'memory', 'none'].includes(options.history) ? options.history : 'browser'
   const memoryHistory = { entries: [], index: -1 }
   app.urls = {} // list of URLs that have been visited and metadata about them, keyed by route, query and body
-  let currentRoute = window.location.pathname // the route currently on screen; the back and forward buttons update window.location before popstate fires, so this is what says which page is being left
+  let currentRoute = window.location.pathname + window.location.search // the route currently on screen, keyed as pageKeyFor keys it; the back and forward buttons update window.location before popstate fires, so this is what says which page is being left
+
+  // a page has one browser history and one set of link, form and back button listeners however many apps it has, and however many copies of this module are loaded, so what they need is kept on the window and shared: every app, so each event can go to the app that should handle it, where in the history the page is, and an app.back() or app.forward() waiting for its page
+  const shared = window.singlePageExpressShared || (window.singlePageExpressShared = { apps: [], currentIndex: 0, highestIndex: 0, pendingTraversal: null, listening: false })
+  const warned = new Set() // warnings that have already been given once
+  function warnOnce (key, message) {
+    if (warned.has(key)) return
+    warned.add(key)
+    console.warn(message)
+  }
   let currentViewTransition // a global reference to the current view transition so we can know when it has ended
   const focusOnLeaving = new Map() // what had focus on each page when it was left, usually the link that was followed, keyed the same way as app.urls, so going back or forward to the page can put focus back there
 
@@ -393,14 +491,16 @@ function singlePageExpress (options) {
   // so the bar is scheduled rather than shown, and a navigation that produces its update before the delay is up cancels it and never shows anything at all
   let topbarTimer = null
   let topbarShowing = false
+  let topbarOwner = null // the navigation that scheduled the bar, which is the only one that may take it down once it's done, so an earlier navigation finishing late doesn't take down a later one's
   const topbarFadeDuration = 120 // long enough to read as a fade, short enough that holding the page back for it does not matter
 
   function topbarWantedFor (route) {
     return (app.topbarEnabled && !app.topBarRoutes) || app.topBarRoutes?.includes?.(route)
   }
 
-  function scheduleTopbar (route) {
+  function scheduleTopbar (route, navigation) {
     if (!topbarWantedFor(route)) return
+    topbarOwner = navigation
     window.clearTimeout(topbarTimer)
     topbarTimer = window.setTimeout(() => {
       topbarTimer = null
@@ -525,10 +625,11 @@ function singlePageExpress (options) {
   app.route = (route) => app.router.route(route)
   app.set = (name, val) => { app.appVars[name] = val; return app }
   app.use = (...args) => {
-    const path = typeof args[0] === 'string' ? args[0] : '/'
+    const hasPath = isPathArgument(args[0])
+    const path = hasPath ? args[0] : '/'
     app.router.use(...args)
     // mounting an app on another app makes it a sub-app, which gets told where it was mounted
-    for (const handle of flattenHandlers(typeof args[0] === 'string' ? args.slice(1) : args)) {
+    for (const handle of flattenHandlers(hasPath ? args.slice(1) : args)) {
       if (handle?.singlePageExpressApp) {
         handle.mountpath = path
         handle.parent = app
@@ -632,6 +733,26 @@ function singlePageExpress (options) {
 
   // #region response object
 
+  // writes a cookie the way express's res.cookie does, for document.cookie
+  function serializeCookie (name, value, options) {
+    const { domain, encode = encodeURIComponent, expires, httpOnly, maxAge, path = '/', partitioned, priority, secure, signed, sameSite } = options
+    let cookieString = `${encode(name)}=${encode(value)}`
+    if (maxAge !== undefined && maxAge !== null && !Number.isNaN(Number(maxAge))) {
+      // express takes maxAge in milliseconds, and sets both an expiry date and a max-age in seconds from it
+      cookieString += `; max-age=${Math.floor(Number(maxAge) / 1000)}`
+      cookieString += `; expires=${new Date(Date.now() + Number(maxAge)).toUTCString()}`
+    } else if (expires instanceof Date) cookieString += `; expires=${expires.toUTCString()}`
+    if (domain) cookieString += `; domain=${domain}`
+    if (path) cookieString += `; path=${path}`
+    if (secure) cookieString += '; secure'
+    if (sameSite) cookieString += `; SameSite=${sameSite === true ? 'Strict' : sameSite}`
+    if (partitioned) cookieString += '; Partitioned'
+    if (priority) cookieString += `; Priority=${priority}`
+    if (httpOnly) warnOnce('httpOnly', 'single-page-express: a cookie set from the browser cannot be HttpOnly, and the browser ignores any cookie that asks to be, so the HttpOnly flag was left off.')
+    if (signed) warnOnce('signed', 'single-page-express: signed cookies are not supported in the browser, so the cookie was set unsigned.')
+    return cookieString
+  }
+
   // every request gets a response object of its own, so a navigation that starts while another is still rendering cannot change what the other one renders, or where
   function createResponse () {
     const res = {}
@@ -654,57 +775,14 @@ function singlePageExpress (options) {
     }
     res.attachment = () => { return res } // stubbed out
     res.cookie = (name, value, options = {}) => {
-      const {
-        domain,
-        encode = encodeURIComponent,
-        expires,
-        httpOnly,
-        maxAge,
-        path = '/',
-        partitioned,
-        priority,
-        secure,
-        signed,
-        sameSite
-      } = options
-      let cookieString = `${encode(name)}=${encode(value)}`
-      if (expires instanceof Date) cookieString += `; expires=${expires.toUTCString()}`
-      if (maxAge) cookieString += `; max-age=${maxAge}`
-      if (domain) cookieString += `; domain=${domain}`
-      if (path) cookieString += `; path=${path}`
-      if (secure) cookieString += '; secure'
-      if (httpOnly) cookieString += '; HttpOnly'
-      if (sameSite) cookieString += `; SameSite=${sameSite}`
-      if (partitioned) cookieString += '; Partitioned'
-      if (priority) cookieString += `; Priority=${priority}`
-      if (signed) {
-        if (app.appVars.env === 'development') console.warn('Signed cookies are not supported in the browser context.')
-      }
-      document.cookie = cookieString
+      // as in express, an object is stored as json, marked with a `j:` prefix that req.cookies reads back
+      const stored = value !== null && typeof value === 'object' ? 'j:' + JSON.stringify(value) : String(value)
+      document.cookie = serializeCookie(name, stored, options)
+      return res
     }
     res.clearCookie = (name, options = {}) => {
-      const {
-        domain,
-        encode = encodeURIComponent,
-        httpOnly,
-        path = '/',
-        partitioned,
-        priority,
-        secure,
-        signed,
-        sameSite
-      } = options
-      const pastDate = new Date(0).toUTCString() // set the cookie's expiration date to a past date
-      let cookieString = `${encode(name)}=; expires=${pastDate}`
-      if (domain) cookieString += `; domain=${domain}`
-      if (path) cookieString += `; path=${path}`
-      if (secure) cookieString += '; secure'
-      if (httpOnly) cookieString += '; HttpOnly'
-      if (sameSite) cookieString += `; SameSite=${sameSite}`
-      if (partitioned) cookieString += '; Partitioned'
-      if (priority) cookieString += `; Priority=${priority}`
-      if (signed) console.warn('Signed cookies are not supported in the frontend.')
-      document.cookie = cookieString
+      document.cookie = serializeCookie(name, '', { ...options, maxAge: undefined, expires: new Date(0) }) // an expiry date in the past removes it
+      return res
     }
     res.download = () => { return res } // stubbed out
     res.end = () => { res.writableEnded = true; res.writableFinished = true; return res } // nothing is sent over the wire, but the flags it sets are observable
@@ -717,9 +795,15 @@ function singlePageExpress (options) {
     res.jsonp = () => { return res } // stubbed out
     res.links = () => { return res } // stubbed out
     res.location = (url) => res.set('Location', url)
-    res.redirect = (status, route) => {
-      if (!route) route = status
-      handleRouteFromPage({ route })
+    res.redirect = (status, url) => {
+      if (url === undefined) url = status // res.redirect(url) or res.redirect(status, url)
+      else if (typeof status === 'number') res.statusCode = status
+      res.set('Location', url)
+      const navigation = navigationOf.get(res)
+      if (navigation?.controller.signal.aborted) return res // a later navigation has taken over
+      // a redirect takes the place of the page that redirected in the history, as it does when a server redirects, so the back button doesn't land on a page that sends you straight forward again
+      const history = res.req?.method !== 'get' ? 'push' : navigation?.history === 'none' ? 'none' : 'replace'
+      handleRouteFromPage({ route: url, history, browserFallback: true }) // a url no route handles is left to the browser to load
       return res
     }
     // res.render is defined below
@@ -811,11 +895,15 @@ function singlePageExpress (options) {
   }
 
   // records a navigation in the history: kind is 'push' for a new entry, 'replace' to replace the current one, or 'none'
-  let warnedHistoryRefused = false
   function recordHistory (kind, entry) {
     if (kind === 'none' || app.historyMode === 'none') return
     if (app.historyMode === 'memory') {
-      if (kind === 'replace' && memoryHistory.index >= 0) memoryHistory.entries[memoryHistory.index] = entry
+      // the page the app started on gets an entry of its own, as it does in the browser's history, so the back button can return to it; the url is left alone in a memory history, so it still names that page
+      if (!memoryHistory.entries.length) {
+        memoryHistory.entries.push({ route: window.location.pathname + window.location.search, method: 'get' })
+        memoryHistory.index = 0
+      }
+      if (kind === 'replace') memoryHistory.entries[memoryHistory.index] = entry
       else {
         memoryHistory.entries.splice(memoryHistory.index + 1) // a new entry drops the ones that were ahead of the current one, as a browser does
         memoryHistory.entries.push(entry)
@@ -823,7 +911,7 @@ function singlePageExpress (options) {
       }
       return
     }
-    const index = kind === 'replace' ? currentIndex : currentIndex + 1
+    const index = kind === 'replace' ? shared.currentIndex : shared.currentIndex + 1
     const state = { index, route: entry.route, method: entry.method } // the route, query string included, and the body are kept so the back and forward buttons can ask for the page again exactly as it was asked for
     if (entry.body !== undefined) state.body = entry.body
     const write = (state) => kind === 'replace' ? window.history.replaceState(state, '', entry.route) : window.history.pushState(state, '', entry.route)
@@ -837,28 +925,26 @@ function singlePageExpress (options) {
       }
     } catch (error) {
       // a browser that won't let the url be changed, as some won't for a page loaded from a file, is given a history of the app's own instead
-      if (!warnedHistoryRefused) console.warn(`single-page-express: the browser refused to record a navigation in its history (${error.message}), so navigations are recorded in a history of the app's own from now on, which app.back() and app.forward() move through. pass history: 'memory' to start out that way.`)
-      warnedHistoryRefused = true
+      warnOnce('historyRefused', `single-page-express: the browser refused to record a navigation in its history (${error.message}), so navigations are recorded in a history of the app's own from now on, which app.back() and app.forward() move through. pass history: 'memory' to start out that way.`)
       app.historyMode = 'memory'
       recordHistory(kind, entry)
       return
     }
-    currentIndex = index
-    if (kind === 'push') highestIndex = index
+    shared.currentIndex = index
+    if (kind === 'push') shared.highestIndex = index
   }
 
   // moves through the history by step entries, as the back and forward buttons do; resolves with true once the page moved to has rendered, or false if there was no entry to move to
-  let pendingTraversal = null
   function traverse (step) {
     if (app.historyMode === 'memory') {
       const entry = memoryHistory.entries[memoryHistory.index + step]
       if (!entry) return Promise.resolve(false)
       memoryHistory.index += step
-      return handleRoute({ ...entry, skipHistory: true, backButtonPressed: step < 0, forwardButtonPressed: step > 0 }).then(() => true)
+      return handleRoute({ ...entry, skipHistory: true, reloadIfUnhandled: true, backButtonPressed: step < 0, forwardButtonPressed: step > 0 }).then(() => true)
     }
-    if (app.historyMode === 'browser' && (step < 0 ? currentIndex > 0 : currentIndex < highestIndex)) {
+    if (app.historyMode === 'browser' && (step < 0 ? shared.currentIndex > 0 : shared.currentIndex < shared.highestIndex)) {
       return new Promise(resolve => {
-        pendingTraversal = resolve
+        shared.pendingTraversal = resolve
         window.history.go(step)
       })
     }
@@ -866,31 +952,60 @@ function singlePageExpress (options) {
   }
   app.back = () => traverse(-1)
   app.forward = () => traverse(1)
-  app.canGoBack = () => app.historyMode === 'memory' ? memoryHistory.index > 0 : app.historyMode === 'browser' && currentIndex > 0
-  app.canGoForward = () => app.historyMode === 'memory' ? memoryHistory.index < memoryHistory.entries.length - 1 : app.historyMode === 'browser' && currentIndex < highestIndex
+  app.canGoBack = () => app.historyMode === 'memory' ? memoryHistory.index > 0 : app.historyMode === 'browser' && shared.currentIndex > 0
+  app.canGoForward = () => app.historyMode === 'memory' ? memoryHistory.index < memoryHistory.entries.length - 1 : app.historyMode === 'browser' && shared.currentIndex < shared.highestIndex
+
+  // splits a route into what routing needs from it, resolving it the way the browser resolves a link, so a relative or absolute url works as well as a path; null if it names another origin
+  function parseRoute (route, settings) {
+    let url
+    try {
+      url = resolveRoute(route)
+    } catch {
+      return null
+    }
+    if (url.protocol !== window.location.protocol || url.host !== window.location.host) return null
+    let routeWithoutQuery = url.pathname
+    if (!settings.strict && routeWithoutQuery.length > 1 && routeWithoutQuery.endsWith('/')) routeWithoutQuery = routeWithoutQuery.slice(0, -1) // remove trailing `/` if it exists and if strict routing is disabled
+    return {
+      route: url.pathname + url.search, // what is asked for, and recorded in the history
+      pathname: url.pathname,
+      routeWithoutQuery, // what the routes are matched against
+      search: url.search,
+      hash: url.hash // never sent to a server, so it's not part of the request, but it says where on the page to scroll to
+    }
+  }
+
+  // true if a route in this app handles this method and route; only a route decides whether to hijack an event, since middleware alone must not turn every link into a single page navigation
+  function appHandles (route, method) {
+    const settings = routingSettings()
+    const parsed = parseRoute(route, settings)
+    return !!parsed && routerHandlesRequest(app.router, parsed.routeWithoutQuery, method, settings)
+  }
 
   // if it's a registered route, fire its event; if it's not, let the browser handle it natively
   async function handleRoute (params) {
-    let route = params.route
     const method = params.method ? ('' + params.method).toLowerCase() : 'get' // http method from the request
-
-    // check if it's a registered route
     const settings = routingSettings()
-    let routeWithoutQuery = route.split('?')[0] // TODO: handle links without href attributes
+    const parsed = parseRoute(params.route, settings)
 
-    // remove trailing `/` if it exists and if strict routing is disabled
-    if (!settings.strict && routeWithoutQuery.length > 1 && routeWithoutQuery.endsWith('/')) routeWithoutQuery = routeWithoutQuery.slice(0, -1)
+    if (!parsed || !routerHandlesRequest(app.router, parsed.routeWithoutQuery, method, settings)) {
+      if (params.reloadIfUnhandled) window.location.reload() // a page gone back or forward to that no route shows is loaded by the browser, as it would have been without the app
+      else if (params.browserFallback) window.location.assign(new URL('' + params.route, document.baseURI).href) // a redirect to somewhere no route handles is too
+      else if (!params.event && !params.fromPage) console.warn(`single-page-express: app.triggerRoute was asked for ${method.toUpperCase()} ${params.route}, which no route handles, so nothing happened.`)
+      return
+    }
 
-    // only a route decides whether to hijack the event; middleware alone must not turn every link into a single page navigation
-    const match = routerHandlesRequest(app.router, routeWithoutQuery, method, settings)
+    // it's a registered route, so hijack the event
+    params.event?.preventDefault()
+    const { route, routeWithoutQuery, hash } = parsed
 
-    if (match) {
-      // it's a registered route, so hijack the event
-      params.event?.preventDefault()
+    // each navigation is tracked; see supersede
+    const navigation = { controller: new window.AbortController(), renders: [], history: params.skipHistory ? 'traversal' : (params.history || 'push') }
 
-      // show top bar
-      scheduleTopbar(routeWithoutQuery)
+    // show top bar
+    scheduleTopbar(routeWithoutQuery, navigation)
 
+    try {
       // save scroll position of current page before moving to the next page, unless scroll restoration is off, which saves measuring every element with an id on every navigation
       if (app.scrollRestoration) {
         app.urls[currentRoute] = {
@@ -918,16 +1033,16 @@ function singlePageExpress (options) {
       }
 
       const pageKey = pageKeyFor(route, params.body)
-      currentRoute = pageKey // from here on, this is the page on screen
+      navigation.pageKey = pageKey
+      if (method === 'get') currentRoute = pageKey // from here on, this is the page on screen; any other method makes its page current only once it renders, since a form posted to a route that renders nothing leaves the page it was on showing
 
-      // record the navigation in the history
-      if (method === 'get') recordHistory(params.skipHistory ? 'none' : (params.history || 'push'), { route, method, body: params.body })
+      // record the navigation in the history; a hash is kept in the url, as the browser would keep it
+      if (method === 'get') recordHistory(params.skipHistory ? 'none' : (params.history || 'push'), { route: route + hash, method, body: params.body })
 
       // build request and response objects
       const req = { ...defaultReq }
       const res = createResponse()
       req.res = res
-      const navigation = { controller: new window.AbortController(), renders: [] }
       navigationOf.set(res, navigation)
       req.signal = navigation.controller.signal // aborted once a later navigation supersedes this one, so a route doing slow work can stop
       if (params.backButtonPressed || params.forwardButtonPressed) navigation.returnFocusTo = focusOnLeaving.get(pageKey) // going back or forward to a page puts focus back where it was when the page was left
@@ -935,9 +1050,12 @@ function singlePageExpress (options) {
 
       // req.body
       if (params.parseBody || params.body) {
-        if (params.event?.target) { // it's possible to submit the form using app.triggerRoute, in which case there won't be form data
-          req.body = Object.fromEntries(new FormData(params.event.target).entries()) // convert the form entries into key/value pairs
-          if (params.event.submitter) req.body[params.event.submitter.name] = params.event.submitter.value // add which button was clicked to req.body
+        const form = params.form || (params.event?.target?.tagName === 'FORM' ? params.event.target : null) // it's possible to submit the form using app.triggerRoute, in which case there won't be form data
+        if (form) {
+          const entries = [...new FormData(form).entries()]
+          const submitter = params.submitter || params.event?.submitter
+          if (submitter?.name) entries.push([submitter.name, submitter.value]) // add which button was clicked to req.body
+          req.body = entriesToObject(entries) // convert the form entries into key/value pairs
         } else if (params.body) req.body = params.body // use manually submitted request body if it is provided instead
         else req.body = {} // otherwise set req.body to an empty object
         if (app.expressVersion > 4 && req.body && Object.keys(req.body).length === 0) req.body = undefined // if req.body is an empty object and the express version is 5+ then set req.body to undefined to match the express api
@@ -948,7 +1066,13 @@ function singlePageExpress (options) {
       for (const cookie of document.cookie.split('; ')) {
         const separator = cookie.indexOf('=')
         if (separator < 1) continue // skip an empty cookie jar and any malformed entries
-        req.cookies[decodeURIComponent(cookie.slice(0, separator))] = decodeURIComponent(cookie.slice(separator + 1)) // cookie values are allowed to contain `=`
+        let value = decodeParam(cookie.slice(separator + 1)) // cookie values are allowed to contain `=`; one that isn't valid percent encoding, which other code on the page may have set, is left as it is
+        if (value.startsWith('j:')) { // a json cookie, as res.cookie writes an object
+          try {
+            value = JSON.parse(value.slice(2))
+          } catch {}
+        }
+        req.cookies[decodeParam(cookie.slice(0, separator))] = value
       }
 
       req.method = method
@@ -957,24 +1081,19 @@ function singlePageExpress (options) {
       req.params = {} // the dispatcher fills this in from each layer that matches as it walks the stack
 
       // req.path and req.protocol
-      const parsedUrl = new URL(window.location.href)
-      req.path = parsedUrl.pathname
-      req.protocol = parsedUrl.protocol.replace(':', '') // express reports the protocol without a trailing colon
+      req.path = parsed.pathname // the path asked for, which the url may not show: a memory history leaves it alone, and only a get changes it
+      req.protocol = window.location.protocol.replace(':', '') // express reports the protocol without a trailing colon
 
       // req.query
-      if (app.appVars['query parser']) {
-        const parts = route.split('?') // split the route by question marks
-        route = parts[0] // the first part is the route
-        const queryString = parts.slice(1).join('?') // all the remaining parts are the query string, a ? within which is part of a value
-        req.query = Object.fromEntries(new URLSearchParams(queryString).entries()) // convert the query string into key/value pairs
-      }
+      if (app.appVars['query parser']) req.query = entriesToObject(new URLSearchParams(parsed.search)) // convert the query string into key/value pairs
 
       req.secure = req.protocol === 'https'
 
-      // req.subdomains
-      const parts = req.hostname.split('.')
-      const subdomains = parts.slice(0, -parseInt(app.appVars['subdomain offset']))
-      req.subdomains = subdomains.reverse()
+      // req.subdomains; express reports none for an ip address
+      const isIpAddress = /^\d{1,3}(\.\d{1,3}){3}$/.test(req.hostname) || req.hostname.includes(':')
+      const hostnameParts = req.hostname.split('.')
+      const subdomainOffset = Math.max(0, parseInt(app.appVars['subdomain offset']) || 0)
+      req.subdomains = isIpAddress ? [] : hostnameParts.slice(0, Math.max(0, hostnameParts.length - subdomainOffset)).reverse()
 
       // attach req object to res
       res.req = req
@@ -1000,14 +1119,7 @@ function singlePageExpress (options) {
       req.url = routeWithoutQuery
       req.baseUrl = ''
       req.singlePageExpressCalledParams = new Map() // tracks which param callbacks have already run for this request
-      const handled = { done: false }
-      const unhandledError = await dispatchRouter(app.router, req, res, settings, {
-        pathname: routeWithoutQuery,
-        baseUrl: '',
-        params: {},
-        error: null,
-        handled
-      })
+      const unhandledError = await dispatchRequest(app.router, req, res, settings, routeWithoutQuery)
       if (unhandledError) { // nothing in the stack handled the error: a navigation triggered by app.triggerRoute rejects with it, and one triggered by the page is reported the way express's default error handler would
         if (!params.event && !params.fromPage) throw unhandledError
         console.error('single-page-express: unhandled error in a route or middleware:')
@@ -1016,8 +1128,10 @@ function singlePageExpress (options) {
 
       // scroll the page appropriately
       const scrollPage = () => {
-        // with scroll restoration off, the page is only scrolled when asked to be
-        if (!app.scrollRestoration) {
+        // a new visit to a url with a hash goes to the element it names, as the browser would
+        const hashElement = hash && !params.backButtonPressed && !params.forwardButtonPressed ? document.getElementById(decodeParam(hash.slice(1))) : null
+        if (hashElement) hashElement.scrollIntoView()
+        else if (!app.scrollRestoration) { // with scroll restoration off, the page is only scrolled when asked to be
           if (res.resetScroll || app.alwaysScrollTop) window.scrollTo(0, 0)
         } else if (!app.urls[pageKey] || res.resetScroll || app.alwaysScrollTop) { // if this page has never been visited before or res.resetScroll or app.alwaysScrollTop is present
           window.scrollTo(0, 0) // scroll to the top
@@ -1046,7 +1160,10 @@ function singlePageExpress (options) {
       // awaiting app.triggerRoute waits for whatever the route rendered to be on the page, render callback included
       await Promise.all(navigation.renders)
       if (navigation.customRender && !navigation.controller.signal.aborted) claimPageSettledCallback()() // a custom render method can't settle the page itself, so it's settled once it's done
-    } else if (!params.event && !params.fromPage) console.warn(`single-page-express: app.triggerRoute was asked for ${method.toUpperCase()} ${routeWithoutQuery}, which no route handles, so nothing happened.`)
+    } finally {
+      // a navigation that rendered nothing, failed, or whose render failed has nothing more to report, so its bar comes down
+      if (topbarOwner === navigation) contentReady()
+    }
   }
 
   // a navigation triggered by the page itself rather than by app.triggerRoute: nothing is waiting on it, so what goes wrong is reported rather than thrown
@@ -1106,12 +1223,24 @@ function singlePageExpress (options) {
   //
   // it returns a promise that settles once the render is on the page and its callback, if it returned a promise, has settled, which is what awaiting app.triggerRoute waits for. a render belonging to a navigation that a later one has superseded is not written to the page
   app.render = function (template, model, callback) {
-    model = model || {}
+    if (typeof model === 'function') { // res.render(view, callback)
+      callback = model
+      model = undefined
+    }
+
+    // what the render reads its options from and clears them on: the response it was called on, or the app. called detached, there is neither, and the window, which a function called without a `this` gets outside strict mode, mustn't stand in for them
+    const context = this && typeof this === 'object' && this !== window ? this : {}
+
+    // as in express, the template sees app.locals, then res.locals for res.render, then the model, each overriding the one before
+    model = { ...app.locals, ...(context !== app ? context.locals : undefined), ...model }
 
     // the navigation this render belongs to, if it's being called as res.render rather than as app.render
-    const navigation = navigationOf.get(this)
+    const navigation = navigationOf.get(context)
     if (navigation?.controller.signal.aborted) return Promise.resolve()
-    if (navigation) supersede(navigation)
+    if (navigation) {
+      supersede(navigation)
+      currentRoute = navigation.pageKey // the page it renders is the one on screen now, whatever the method that asked for it
+    }
     let finish
     let fail
     const rendered = new Promise((resolve, reject) => { finish = resolve; fail = reject })
@@ -1119,38 +1248,38 @@ function singlePageExpress (options) {
     const superseded = () => !!navigation?.controller.signal.aborted
 
     // clear all `this` variables so they do not persist but store local copies for this method invocation's use
-    const thisTitle = this.title
-    const thisBeforeRender = this.beforeRender
-    const thisTarget = this.target
-    const thisAppendTargets = this.appendTargets
-    const thisFocus = this.focus
-    const thisAnnounce = this.announce
-    const thisRemoveMetaTags = this.removeMetaTags
-    const thisRemoveStyleTags = this.removeStyleTags
-    const thisRemoveLinkTags = this.removeLinkTags
-    const thisRemoveScriptTags = this.removeScriptTags
-    const thisRemoveBaseTags = this.removeBaseTags
-    const thisRemoveTemplateTags = this.removeTemplateTags
-    const thisRemoveHeadTags = this.removeHeadTags
-    const thisSkipViewTransition = this.skipViewTransition
-    const thisUpdateDelay = this.updateDelay
-    const thisAfterRender = this.afterRender
-    this.title = null
-    this.beforeRender = null
-    this.target = null
-    this.appendTargets = null
-    this.focus = null
-    this.announce = null
-    this.removeMetaTags = null
-    this.removeStyleTags = null
-    this.removeLinkTags = null
-    this.removeScriptTags = null
-    this.removeBaseTags = null
-    this.removeTemplateTags = null
-    this.removeHeadTags = null
-    this.skipViewTransition = null
-    this.updateDelay = null
-    this.afterRender = null
+    const thisTitle = context.title
+    const thisBeforeRender = context.beforeRender
+    const thisTarget = context.target
+    const thisAppendTargets = context.appendTargets
+    const thisFocus = context.focus
+    const thisAnnounce = context.announce
+    const thisRemoveMetaTags = context.removeMetaTags
+    const thisRemoveStyleTags = context.removeStyleTags
+    const thisRemoveLinkTags = context.removeLinkTags
+    const thisRemoveScriptTags = context.removeScriptTags
+    const thisRemoveBaseTags = context.removeBaseTags
+    const thisRemoveTemplateTags = context.removeTemplateTags
+    const thisRemoveHeadTags = context.removeHeadTags
+    const thisSkipViewTransition = context.skipViewTransition
+    const thisUpdateDelay = context.updateDelay
+    const thisAfterRender = context.afterRender
+    context.title = null
+    context.beforeRender = null
+    context.target = null
+    context.appendTargets = null
+    context.focus = null
+    context.announce = null
+    context.removeMetaTags = null
+    context.removeStyleTags = null
+    context.removeLinkTags = null
+    context.removeScriptTags = null
+    context.removeBaseTags = null
+    context.removeTemplateTags = null
+    context.removeHeadTags = null
+    context.skipViewTransition = null
+    context.updateDelay = null
+    context.afterRender = null
 
     const postRenderCallbacks = () => {
       // fire post-render callback for this template if it exists
@@ -1224,6 +1353,7 @@ function singlePageExpress (options) {
           // build a dom from the rendered markup
           let doc
           try {
+            parser = parser || new window.DOMParser()
             doc = parser.parseFromString(markup, 'text/html')
           } catch (error) {
             const msg = `single-page-express: error parsing post-rendered template: ${template}`
@@ -1236,10 +1366,10 @@ function singlePageExpress (options) {
             // replace title tag with the new one
             if (thisTitle) { // check if res.title is set
               if (document.querySelector('title')) { // check if the title element exists
-                document.querySelector('title').innerHTML = thisTitle // replace the page title with the new title from res.title
+                document.querySelector('title').textContent = thisTitle // replace the page title with the new title from res.title
               }
             } else if (doc.querySelector('title') && document.querySelector('title')) { // otherwise check if a <title> tag exists in the template
-              document.querySelector('title').innerHTML = doc.querySelector('title').innerHTML // if so, replace the page title with the new title from the <title> tag
+              document.querySelector('title').textContent = doc.querySelector('title').textContent // if so, replace the page title with the new title from the <title> tag
             }
 
             // determine the targets
@@ -1277,24 +1407,29 @@ function singlePageExpress (options) {
             const oldHeadElements = Array.from(document.head.children)
             const newHeadElements = Array.from(doc.head.children)
             const oldHeadElementsStrings = oldHeadElements.map(el => el.outerHTML) // for comparison
-            const diffElements = newHeadElements.filter(el => !oldHeadElementsStrings.includes(el.outerHTML)) // figure out which head elements are new
+            const diffElements = newHeadElements.filter(el => !oldHeadElementsStrings.includes(el.outerHTML) && !(el.nodeName === 'TITLE' && document.querySelector('title'))) // figure out which head elements are new; the title has been dealt with already
 
-            // wait until link tags finish loading before updating the DOM to prevent a FOUC https://en.wikipedia.org/wiki/Flash_of_unstyled_content
-            const linkTagsInDiff = diffElements.filter(el => el.tagName.toLowerCase() === 'link')
+            // wait until new stylesheets finish loading before updating the DOM to prevent a FOUC https://en.wikipedia.org/wiki/Flash_of_unstyled_content
+            //
+            // only a stylesheet is waited for: most other kinds of link, such as canonical, alternate, prev and next, fetch nothing and so never fire a load or error event at all
             const loadPromises = []
-            for (const linkTag of linkTagsInDiff) loadPromises.push(new Promise((resolve) => { linkTag.addEventListener('load', () => resolve()); linkTag.addEventListener('error', () => resolve()) })) // (one that fails to load mustn't hold the page back forever)
+            for (const linkTag of diffElements) {
+              if (linkTag.nodeName !== 'LINK' || !linkTag.relList.contains('stylesheet')) continue
+              loadPromises.push(new Promise((resolve) => { linkTag.addEventListener('load', () => resolve()); linkTag.addEventListener('error', () => resolve()) })) // (one that fails to load mustn't hold the page back forever)
+            }
 
-            // wait until script tags finish loading before updating the DOM to prevent a FOUC https://en.wikipedia.org/wiki/Flash_of_unstyled_content
             for (const tag of diffElements) {
-              // if the script tag is for a new script, don't update the DOM until it finishes loading
-              if (tag.nodeName === 'SCRIPT' && !document.querySelector(`script[src="${tag.src}"]`) && !document.querySelector(`script[src="${tag.src.replace(window.location.origin, '')}"]`)) {
+              // a script from the parsed template is inert, so a new one is made in its place, with all of its attributes and its contents, which is what runs it
+              if (tag.nodeName === 'SCRIPT' && !(tag.src && [...document.scripts].some(script => script.src === tag.src))) {
                 const script = document.createElement('script')
-                script.src = tag.src
-                script.type = 'text/javascript'
-                script.async = true
-                loadPromises.push(new Promise((resolve) => { script.onload = () => resolve(); script.onerror = () => resolve() }))
+                for (const attrib of tag.attributes) script.setAttribute(attrib.name, attrib.value)
+                script.textContent = tag.textContent
+                if (tag.src) {
+                  script.async = tag.hasAttribute('async') // new scripts run in the order the template lists them, unless they ask not to
+                  loadPromises.push(new Promise((resolve) => { script.addEventListener('load', () => resolve()); script.addEventListener('error', () => resolve()) })) // wait until it loads before updating the DOM, so the new page doesn't appear without it
+                }
                 document.head.appendChild(script)
-              } else document.head.appendChild(tag) // if it's a script we've already seen before, we don't need to wait for it
+              } else document.head.appendChild(tag) // if it's a script we've already seen before, it isn't run again
             }
 
             // update DOM after all link tags and script tags have finished loading
@@ -1370,7 +1505,7 @@ function singlePageExpress (options) {
                   const declaredFocusEl = thisFocus ? document.querySelector(thisFocus) : null
                   if (!declaredFocusEl && returnFocus()) return
                   let focusEl = declaredFocusEl || document.body.querySelector('[autofocus]') // see if there's a declared focus element
-                  if (focusEl?.closest('[inert], [aria-disabled], [aria-hidden="true"]')) focusEl = null // don't focus elements that have been declared inert
+                  if (focusEl?.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]')) focusEl = null // don't focus elements that have been declared inert
                   if (focusEl && focusEl !== document.activeElement) {
                     focusEl.focus() // only focus if not already focused
                     if (!validElementsForOutline.includes(focusEl.tagName)) focusEl.style.outline = 'none'
@@ -1388,7 +1523,7 @@ function singlePageExpress (options) {
                 // on going back or forward to a page, puts focus back on what had it when the page was left, so a keyboard user carries on from the link they followed rather than from the top of the page; says whether it could
                 function returnFocus () {
                   const returnEl = findDescribedElement(navigation?.returnFocusTo)
-                  if (!returnEl || returnEl.closest('[inert], [aria-disabled], [aria-hidden="true"]')) return false
+                  if (!returnEl || returnEl.closest('[inert], [aria-disabled="true"], [aria-hidden="true"]')) return false
                   returnEl.focus({ preventScroll: app.scrollRestoration }) // with scroll restoration on, the page is about to be put back where it was, which focusing must not undo
                   return document.activeElement === returnEl // an element that can't take focus, or no longer can, is passed over
                 }
@@ -1414,7 +1549,16 @@ function singlePageExpress (options) {
           }
         }
       }
-      if (!updating) finish() // nothing is going to be written to the page, which has already been said
+      if (!updating) { // nothing is going to be written to the page, which has already been said; the callback still hears why, as it would in express
+        if (typeof callback !== 'function') finish()
+        else {
+          try {
+            Promise.resolve(callback(err, markup)).then(finish, fail)
+          } catch (error) {
+            fail(error)
+          }
+        }
+      }
     }
     return rendered
   }
@@ -1423,7 +1567,32 @@ function singlePageExpress (options) {
 
   // #region start the router
 
-  if (!document.singlePageExpressEventListenerAdded) {
+  // this app gets the page's events, along with every other app on it; see shared
+  shared.apps.push({ app, appHandles, handleRoute, handleRouteFromPage })
+
+  // the page the user started on has no history state of its own, and without giving it one the back button cannot return to it
+  if (app.historyMode === 'browser' && typeof window.history.state?.index !== 'number') {
+    try {
+      window.history.replaceState({ ...window.history.state, index: 0 }, '', window.location.href)
+    } catch {} // (a browser that refuses is dealt with on the first navigation; see recordHistory)
+  }
+
+  if (!shared.listening) {
+    shared.listening = true // the listeners are added once per page, however many apps are made, and however many copies of this module are loaded
+    shared.currentIndex = window.history.state?.index ?? 0
+    shared.highestIndex = shared.currentIndex // how far forward the history goes, which a new entry cuts back to itself
+
+    // the app that handles a request the page makes: the most recently made app that isn't mounted on another one and has a route for it, so a sub-app made before the app it's mounted on doesn't get events meant for its parent
+    const appFor = (route, method, historyMode) => {
+      for (let index = shared.apps.length - 1; index >= 0; index--) {
+        const entry = shared.apps[index]
+        if (entry.app.parent || (historyMode && entry.app.historyMode !== historyMode)) continue
+        if (entry.appHandles(route, method)) return entry
+      }
+      return null
+    }
+    const sameOrigin = (url) => url.protocol === window.location.protocol && url.host === window.location.host
+
     // listen for link navigation events
     document.addEventListener('click', (event) => {
       // a click anywhere inside a link follows it, unless it's a click the browser gives a meaning of its own: one that's already been handled, one with a modifier key or a button other than the main one (opening the link in a new tab or window), or one on a link to another window, a download, or another origin
@@ -1432,41 +1601,69 @@ function singlePageExpress (options) {
       if (!link) return
       const target = link.getAttribute('target')
       if ((target && target !== '_self') || link.hasAttribute('download')) return
-      if (new URL(link.href, window.location.href).origin !== window.location.origin) return
-      handleRouteFromPage({ route: link.getAttribute('href'), event })
+      let url
+      try {
+        url = resolveRoute(link.getAttribute('href')) // resolved as the browser would resolve it, so a relative or absolute url to this origin works as well as a path
+      } catch {
+        return
+      }
+      if (!sameOrigin(url)) return
+      if (url.hash && url.pathname === window.location.pathname && url.search === window.location.search) return // a link to a place on the page that's showing is left to the browser, which scrolls to it
+      const route = url.pathname + url.search + url.hash
+      appFor(route, 'get')?.handleRouteFromPage({ route, event })
     })
 
     // listen for form submits
     document.addEventListener('submit', (event) => {
-      if (event.target.getAttribute('action')) handleRouteFromPage({ route: event.target.getAttribute('action'), event, parseBody: true, method: event.target.getAttribute('method') })
+      if (event.defaultPrevented) return // something else, such as validation, has stopped it
+      const form = event.target
+      const submitter = event.submitter
+      // a button can override where its form goes, how, and to which window, as it can in the browser
+      const target = submitter?.getAttribute('formtarget') ?? form.getAttribute('target')
+      if (target && target !== '_self') return
+      const method = (submitter?.getAttribute('formmethod') || form.getAttribute('method') || 'get').toLowerCase()
+      if (method === 'dialog') return
+      let url
+      try {
+        url = resolveRoute((submitter?.hasAttribute('formaction') ? submitter.getAttribute('formaction') : form.getAttribute('action')) ?? '') // a form with no action submits to the page it's on
+      } catch {
+        return
+      }
+      if (!sameOrigin(url)) return
+      if (method === 'get') {
+        // a get puts the form's fields in the query string, replacing any the action had, as the browser does
+        const fields = new URLSearchParams()
+        for (const [name, value] of new FormData(form).entries()) fields.append(name, typeof value === 'string' ? value : value.name)
+        if (submitter?.name) fields.append(submitter.name, submitter.value)
+        const route = url.pathname + '?' + fields.toString()
+        appFor(route, 'get')?.handleRouteFromPage({ route, event, method })
+      } else {
+        const route = url.pathname + url.search
+        appFor(route, method)?.handleRouteFromPage({ route, event, form, submitter, parseBody: true, method })
+      }
     })
-  }
-  document.singlePageExpressEventListenerAdded = true // prevent attaching the event to the DOM twice
 
-  // listen for back/forward button properly; the entry the page was loaded on has no history state of its own, and without giving it one the back button cannot return to the page the user started on
-  if (app.historyMode === 'browser' && typeof window.history.state?.index !== 'number') window.history.replaceState({ ...window.history.state, index: 0 }, '', window.location.href)
-  let currentIndex = window.history.state?.index ?? 0
-  let highestIndex = currentIndex // how far forward the history goes, which a new entry cuts back to itself
-  if (!window.singlePageExpressGlobalsInitialized) {
-    window.singlePageExpressGlobalsInitialized = true // this check prevents the event listener from being loaded multiple times if this constructor gets executed more than once
+    // listen for back/forward button properly
     window.addEventListener('popstate', (event) => {
       const state = event.state
-      if (!state) return
-      let backButtonPressed = false
-      let forwardButtonPressed = false
-      const newIndex = state.index
-      if (newIndex < currentIndex) backButtonPressed = true
-      else if (newIndex > currentIndex) forwardButtonPressed = true
-      currentIndex = newIndex
+      const traversal = shared.pendingTraversal
+      shared.pendingTraversal = null
+      // an entry without state of its own was made by the browser, for a link to a place on a page, so moving to or from one stays on the page that's showing, which the browser has already scrolled
+      if (!state || typeof state.index !== 'number' || state.index === shared.currentIndex) return traversal?.(true)
+      const backButtonPressed = state.index < shared.currentIndex
+      const forwardButtonPressed = !backButtonPressed
+      shared.currentIndex = state.index
       // the page is asked for again exactly as it was the first time: by its route, query string included, and with its body, if it had one
-      const traversal = pendingTraversal
-      pendingTraversal = null
-      handleRoute({
-        route: state.route ?? window.location.pathname + window.location.search,
+      const route = state.route ?? window.location.pathname + window.location.search
+      const entry = appFor(route, 'get', 'browser') || [...shared.apps].reverse().find(candidate => !candidate.app.parent && candidate.app.historyMode === 'browser')
+      if (!entry) return traversal?.(true)
+      entry.handleRoute({
+        route,
         method: 'get',
         body: state.body,
         fromPage: true,
         skipHistory: true, // skipHistory prevents adding a new entry to history when responding to a back/forward button request
+        reloadIfUnhandled: true,
         backButtonPressed,
         forwardButtonPressed
       }).then(() => traversal?.(true), error => {

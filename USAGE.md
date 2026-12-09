@@ -135,6 +135,8 @@ app.use(function (err, req, res, next) {
 })
 ```
 
+As in Express, a handler can call `next()` whenever it's ready, including later from a timer or a callback, and `next('route')` skips the rest of the current route's handlers.
+
 One thing differs from Express, and it is deliberate: **middleware alone will not capture a link.** `single-page-express` only hijacks a click or form submit when a *route* matches it, because middleware registered at `/` would otherwise turn every link on the page, including links to other sites, into a single page app navigation. Middleware still runs for every request that a route does handle.
 
 ### Routers
@@ -199,7 +201,7 @@ app.get('/users/:userId', function (req, res) {
 
 Routers have their own `param()` method that works the same way for the routes they hold.
 
-You can also call `app.triggerRoute(params)` to activate the route callback registered for a given route, as though the link was clicked or a form was POSTed. It returns a promise that resolves once the route callback has finished and what it rendered is on the page, its render callback included, so you can `await` it. It rejects with any error the route or a render callback threw that nothing handled, and a route nothing handles is warned about.
+You can also call `app.triggerRoute(params)` to activate the route callback registered for a given route, as though the link was clicked or a form was POSTed. It returns a promise that resolves once the route callback has finished and what it rendered is on the page, its render callback included, so you can `await` it. A handler that returns without calling `next()`, or whose promise settles without calling it, counts as finished for this; if it calls `next()` later anyway, from a timer or a callback, the rest of the stack still runs, but the promise doesn't wait for it, so use an `async` handler where you need to `await` the whole navigation. It rejects with any error the route or a render callback threw that nothing handled, and a route nothing handles is warned about.
 
 Params accepted by `app.triggerRoute` include:
 

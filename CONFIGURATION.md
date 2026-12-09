@@ -43,7 +43,7 @@ If this DOM manipulation behavior is undesirable to you, you can supply your own
 
 #### Basic configuration
 
-- `expressVersion` *[Number]*: Optionally set which version of the Express API to use for route string parsing. Supports values `4` or `5`. Express 3 and below are not supported. Defaults to `5`.
+- `expressVersion` *[Number]*: Optionally set which version of the Express API to use for route string parsing. Supports values `4` or `5`, given as a number or a string; anything above `5` uses the Express 5 parser. Express 3 and below are not supported. Defaults to `5`.
 - `templatingEngine` *[String]*: Which Express templating system to use. You must include the package in your app and supply the module as an argument to this param. This param is required if you use the default render method and do not supply your own.
 - `templates` *[Object]*: Supply an object with keys that are template names and values that are template strings. This param is required if you use the default render method and do not supply your own.
 - `htmlValidator` *[Object]*: Optionally supply an HTML validator to check the markup your templates render. Anything with a `validateStringSync(markup)` or `validateString(markup)` method will do; an [html-validate](https://html-validate.org/) instance is what this was built against, and `singlePageExpress.htmlValidateConfig` is a config for one that accounts for what a templating engine does to your markup. Only relevant if you use the default render method. Default: none.
@@ -151,7 +151,7 @@ These docs describe the Express 5 API, which is what `single-page-express` targe
 
 #### Properties
 
-- `app.locals` *[Object]*: Supported as a plain object you can store values on. Note that there is no concept of a "view engine" in `single-page-express`, so unlike Express it is not handed to your templates automatically; pass what you need through the model instead.
+- `app.locals` *[Object]*: Supported. As in Express, what you store on it is handed to every template along with the model, which overrides it.
 - `app.mountpath` *[String]*: Supported. Returns the path this app was mounted at with `app.use()`, or `''` if it is not mounted on another app.
 - `app.parent` *[Object]*: The app this one is mounted on, or `null`.
 
@@ -183,7 +183,7 @@ These docs describe the Express 5 API, which is what `single-page-express` targe
 
 ##### New methods defined by single-page-express
 
-- `app.triggerRoute(params)`: This will activate the route callback registered for a given route, as though a link was clicked or a form was POSTed. Returns a promise that resolves once the route callback has finished and what it rendered is on the page, its render callback included, so you can `await` it. It rejects with any error the route or a render callback threw that nothing handled, and a route nothing handles is warned about.
+- `app.triggerRoute(params)`: This will activate the route callback registered for a given route, as though a link was clicked or a form was POSTed. Returns a promise that resolves once the route callback has finished and what it rendered is on the page, its render callback included, so you can `await` it. A handler that returns without calling `next()` counts as finished; if it calls `next()` later from a timer or a callback, the rest of the stack still runs, but the promise doesn't wait for it. It rejects with any error the route or a render callback threw that nothing handled, and a route nothing handles is warned about.
   - Params accepted by `app.triggerRoute` include:
     - `route` *[String]*: Which route you're triggering.
     - `method` *[String]*: e.g. GET, POST, etc. (Case insensitive.)
@@ -240,7 +240,7 @@ Likewise all other `req` methods [from the Node.js API](https://nodejs.org/api/h
 
 - `res.app` *[Object]*: Supported, however the app object returned will not have all the same properties and methods as Express itself due to the API differences documented above.
 - `res.headersSent` *[Boolean]*: **Stubbed out**. This will always be `false` because nothing is ever sent over the wire in single page app contexts.
-- `res.locals` *[Object]*: Supported as a plain object you can store values on for the duration of a request. Note that there is no concept of a "view engine" in `single-page-express`, so unlike Express it is not handed to your templates automatically; pass what you need through the model instead.
+- `res.locals` *[Object]*: Supported. As in Express, what you store on it for the duration of a request is handed to the template `res.render()` renders, overriding `app.locals`, and overridden by the model.
 - `res.req` *[Object]*: Supported.
 - Other `res` properties [from the Node.js API](https://nodejs.org/api/http.html#class-httpserverresponse): **Stubbed out**. They are uncommonly used in Express applications, so they return inert values rather than doing anything, but they are present so that a route written against them does not crash when it is reused on the frontend. This covers `connection`, `destroyed`, `finished`, `sendDate`, `socket`, `strictContentLength`, `writable`, `writableEnded` and `writableFinished`. `statusCode` and `statusMessage` are real: they record whatever you set, including through `res.status()` and `res.writeHead()`.
 
@@ -268,8 +268,8 @@ Likewise all other `req` methods [from the Node.js API](https://nodejs.org/api/h
 
 - `res.append()`: Supported in the sense that headers have no meaning in the browser, but they are recorded, so a route that sets a header and reads it back gets what it set. Appends to an existing header, turning it into an array as Express does.
 - `res.attachment()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
-- `res.cookie()`: Supported.
-- `res.clearCookie()`: Supported.
+- `res.cookie()`: Supported, and chainable. As in Express, `maxAge` is in milliseconds and an object is stored as JSON, which `req.cookies` reads back. A cookie set from the browser can't be `HttpOnly` or signed, so those options are left off, with a warning.
+- `res.clearCookie()`: Supported, and chainable.
 - `res.download()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
 - `res.end()`: **Stubbed out** because nothing is ever sent over the wire, but it does set `res.writableEnded` and `res.writableFinished` so that code checking those behaves consistently.
 - `res.format()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
@@ -278,7 +278,7 @@ Likewise all other `req` methods [from the Node.js API](https://nodejs.org/api/h
 - `res.jsonp()`: **Stubbed out** but does nothing because it is not useful in single page app contexts.
 - `res.links()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
 - `res.location()`: Supported in the sense that headers have no meaning in the browser, but they are recorded, so a route that sets a header and reads it back gets what it set.
-- `res.redirect()`: Supported.
+- `res.redirect()`: Supported. A redirect from a GET takes the place of the page that redirected in the history, as a server redirect does, and a redirect to a url no route handles, such as one only the server has or one on another origin, is left to the browser to load.
 - `res.render()`: Supported.
 - `res.send()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
 - `res.sendFile()`: **Stubbed out** but does nothing because there is no request cycle concept in single page app contexts.
