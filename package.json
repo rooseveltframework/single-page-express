@@ -1,6 +1,7 @@
 {
   "name": "single-page-express",
   "description": "📄 A client-side implementation of the Express route API.",
+  "version": "2.3.2",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -8,11 +9,25 @@
       "url": "https://github.com/rooseveltframework/single-page-express/graphs/contributors"
     }
   ],
-  "version": "2.3.1",
-  "files": [
-    "dist",
-    "*.md"
+  "license": "CC-BY-4.0",
+  "homepage": "https://rooseveltframework.org/docs/single-page-express/latest",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rooseveltframework/single-page-express.git"
+  },
+  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6",
+  "keywords": [
+    "single page app",
+    "SPA",
+    "SPE",
+    "express",
+    "express.js",
+    "router",
+    "frontend router",
+    "client-side routing",
+    "roosevelt"
   ],
+  "main": "dist/single-page-express.cjs",
   "exports": {
     ".": {
       "import": "./dist/single-page-express.mjs",
@@ -20,43 +35,30 @@
     },
     "./min": {
       "default": "./dist/single-page-express.min.mjs"
-    }
+    },
+    "./package.json": "./package.json"
   },
-  "homepage": "https://rooseveltframework.org/docs/single-page-express/latest",
-  "license": "CC-BY-4.0",
+  "files": [
+    "dist",
+    "*.md"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },
-  "main": "single-page-express.js",
   "dependencies": {
-    "path-to-regexp": "9.0.0",
+    "path-to-regexp": "9.0.1",
     "path-to-regexp-express4": "npm:path-to-regexp@0.1.13",
     "topbar": "3.0.1"
   },
   "devDependencies": {
     "express": "5.3.0",
-    "html-validate": "11.21.1",
-    "playwright": "1.65.1",
+    "html-validate": "11.27.0",
+    "playwright": "1.65.2",
     "standard": "17.1.2",
-    "teddy": "2.3.3",
+    "teddy": "2.3.4",
     "terser-webpack-plugin": "5.6.1",
     "webpack": "5.113.0",
-    "webpack-cli": "7.3.1"
-  },
-  "scripts": {
-    "build": "webpack",
-    "sample-app-basic-frontend-only": "node scripts/serve-sample-app.js basicFrontendOnly",
-    "sample1": "node --run sample-app-basic-frontend-only",
-    "sample-app-basic-frontend-only-with-templating": "node scripts/serve-sample-app.js basicFrontendOnlyWithTemplating",
-    "sample2": "node --run sample-app-basic-frontend-only-with-templating",
-    "express-sample": "cd sampleApps/express && node server.js",
-    "sample3": "node --run express-sample",
-    "express-complex": "cd sampleApps/express-complex && node server.js",
-    "sample4": "node --run express-complex",
-    "lint": "standard",
-    "lint-fix": "standard --fix",
-    "test": "node --run build && node --test",
-    "coverage": "node --run build && node --test --experimental-test-coverage"
+    "webpack-cli": "7.3.3"
   },
   "standard": {
     "ignore": [
@@ -65,18 +67,19 @@
       "sampleApps/express-complex/public"
     ]
   },
-  "repository": {
-    "type": "git",
-    "url": "git://github.com/rooseveltframework/single-page-express.git"
-  },
-  "keywords": [
-    "single page app",
-    "SPA",
-    "SPE",
-    "express",
-    "express.js",
-    "router",
-    "frontend router"
-  ],
-  "funding": "https://www.paypal.com/donate/?hosted_button_id=2L2X8GRXZCGJ6"
+  "scripts": {
+    "sample1": "node --run sample-app-basic-frontend-only",
+    "sample-app-basic-frontend-only": "node scripts/serve-sample-app.js basicFrontendOnly",
+    "sample2": "node --run sample-app-basic-frontend-only-with-templating",
+    "sample-app-basic-frontend-only-with-templating": "node scripts/serve-sample-app.js basicFrontendOnlyWithTemplating",
+    "sample3": "node --run express-sample",
+    "express-sample": "cd sampleApps/express && node server.js",
+    "sample4": "node --run express-complex",
+    "express-complex": "cd sampleApps/express-complex && node server.js",
+    "build": "webpack",
+    "lint": "standard",
+    "lint-fix": "standard --fix",
+    "test": "node --run build && node --test",
+    "coverage": "node --run build && node --test --experimental-test-coverage"
+  }
 }

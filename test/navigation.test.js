@@ -164,7 +164,7 @@ for (const browserName of browsers) {
           seen.push(shown(), window.location.href === url && window.history.length === length)
           return seen
         })
-        assert.deepEqual(result, [true, 'one', false, true, true, 'two', false, 'one', true])
+        assert.deepEqual(result, [true, 'one', true, true, true, 'two', false, 'one', true]) // (the page the app started on is an entry too, so there's somewhere to go back to from 'one')
       })
 
       test('a page loaded from a file can keep a memory history, leaving the url alone', { timeout }, async () => {

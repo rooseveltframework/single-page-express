@@ -1,3 +1,31 @@
+## 2.3.2
+
+- Changed `res.render` to hand templates `app.locals` and `res.locals` along with the model, as Express does. The model overrides `res.locals`, which overrides `app.locals`.
+- Changed form handling to work the way the browser does. A form with no `action` submits to the page it's on. A GET form puts its fields in `req.query` rather than `req.body`. A submit button's `formaction`, `formmethod` and `formtarget` are honored, and a submit that something else has already prevented is left alone.
+- Changed link handling to capture relative urls, absolute urls to the same origin, and links with a hash, which is scrolled to once the page renders.
+- Changed `res.redirect` so that a redirect from a GET takes the place of the page that redirected in the history, and a redirect to a url no route handles is left to the browser to load.
+- Changed a memory history to give the page the app started on an entry of its own, so the back button can return to it. Going back or forward to a page no route handles now loads it in the browser.
+- Changed `res.cookie` and `res.clearCookie` to return `res` so they chain, to read `maxAge` in milliseconds as Express does, and to store an object as JSON, which `req.cookies` reads back. `HttpOnly` is left off with a warning, since the browser drops any cookie set from the page that asks for it.
+- Changed a key repeated in the query string or a form to be read as an array, as Express does.
+- Fixed `next('route')` running the rest of the current route's handlers instead of skipping them.
+- Fixed a handler that calls `next()` later, from a timer or a callback, stopping the request.
+- Fixed errors not reaching the error handlers of a router or app mounted where they happened, or a route's own error handlers.
+- Fixed a new `<link>` in a template's head that never loads anything, such as a canonical link, holding the page back forever.
+- Fixed the top bar staying on screen after a navigation that rendered nothing, failed, or rendered a template that doesn't exist.
+- Fixed links and forms going to whichever app was made first, so a sub-app made before the app it's mounted on took them.
+- Fixed one cookie that isn't valid percent encoding breaking every navigation.
+- Fixed an `expressVersion` given as a string, or above `5`, using the Express 4 route parser.
+- Fixed params not being decoded in Express 4 mode.
+- Fixed `req.path` reporting the url's path rather than the one asked for, which differ for a POST and in a memory history.
+- Fixed the constructor throwing when called with no options.
+- Fixed a render callback never hearing about a template that doesn't exist or failed to render.
+- Fixed a new `<script>` in a template's head losing its contents, its `type` and its other attributes.
+- Fixed requiring the module throwing where there is no DOM, such as from routes shared with the server.
+- Fixed `app.use()` with an array of paths mounting its middleware at `/`, and added support for regular expressions as route paths.
+- Fixed `req.subdomains` for a `subdomain offset` of `0` and for an ip address.
+- Fixed `package.json`'s `main` pointing at a file that isn't published.
+- Updated dependencies.
+
 ## 2.3.1
 
 - Changed the default render method to skip view transitions for users whose system asks for reduced motion. Added the `viewTransitionsWithReducedMotion` constructor param to keep them.
