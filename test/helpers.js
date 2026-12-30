@@ -1,8 +1,10 @@
 // shared browser setup for the test suites that exercise the router API directly against the built bundle
 const { spawn } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
-const os = require('node:os')
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
+const esbuild = require('esbuild')
 const playwright = require('playwright')
 
 const bundle = path.join(__dirname, '..', 'dist', 'single-page-express.js')
@@ -11,9 +13,13 @@ const origin = 'http://single-page-express.test'
 // the browsers the suites run against
 const browsers = ['chromium', 'firefox']
 
+// c8 sets NODE_V8_COVERAGE to the directory it reads coverage data from; only chromium can record it
+const recordsCoverage = (page) => process.env.NODE_V8_COVERAGE && page.context().browser().browserType().name() === 'chromium'
+
 // opens a page on a real origin with the built bundle loaded, so history, cookies and the DOM all behave normally
 async function openPage (browser) {
   const page = await browser.newPage()
+  if (recordsCoverage(page)) await page.coverage.startJSCoverage({ resetOnNavigation: false })
   const pageErrors = []
   page.on('pageerror', error => pageErrors.push(error.message))
   await page.route(origin + '/**', route => route.fulfill({
@@ -21,31 +27,42 @@ async function openPage (browser) {
     body: '<html><head><title>test</title></head><body><div id="app"></div></body></html>'
   }))
   await page.goto(origin + '/')
-  await page.addScriptTag({ content: fs.readFileSync(bundle, 'utf8') })
+  await page.addScriptTag({ path: bundle })
   page.pageErrors = pageErrors
   return page
 }
 
-// bundles html-validate's browser build so it can be loaded into a page, the way a user of single-page-express would bundle it into their own app; it is not a dependency of the module itself, so there is no prebuilt browser bundle of it to load
-function bundleHtmlValidate () {
-  const root = path.join(__dirname, '..')
-  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'single-page-express-html-validate-'))
-  const outputFile = path.join(outputDir, 'html-validate.browser.js')
-  const webpack = require('webpack')
-  return new Promise((resolve, reject) => {
-    webpack({
-      mode: 'production',
-      context: root,
-      entry: 'html-validate/browser',
-      output: { path: outputDir, filename: path.basename(outputFile), library: 'htmlValidate', libraryTarget: 'umd', globalObject: 'this' },
-      resolve: { conditionNames: ['browser', 'require', 'default'] },
-      performance: { hints: false }
-    }, (error, stats) => {
-      if (error) return reject(error)
-      if (stats.hasErrors()) return reject(new Error('could not bundle html-validate for the browser:\n' + stats.toString({ errors: true, all: false })))
-      resolve(fs.readFileSync(outputFile, 'utf8'))
-    })
+// the bundle's source map in the format node saves it in; c8 ignores the coverage of sources that don't have absolute urls
+function getSourceMapCache () {
+  const sourceMap = JSON.parse(fs.readFileSync(bundle + '.map', 'utf8'))
+  sourceMap.sources = sourceMap.sources.map(source => new URL(source, pathToFileURL(bundle)).href)
+  return { [pathToFileURL(bundle).href]: { data: sourceMap } }
+}
+
+// closes a page opened with openPage, saving the bundle's coverage for c8 if it is being recorded
+async function closePage (page) {
+  if (recordsCoverage(page)) {
+    const entries = await page.coverage.stopJSCoverage()
+    const result = entries
+      .filter(entry => path.basename(entry.url) === path.basename(bundle))
+      .map(({ scriptId, functions }) => ({ scriptId, url: pathToFileURL(bundle).href, functions }))
+    fs.writeFileSync(path.join(process.env.NODE_V8_COVERAGE, `coverage-browser-${randomUUID()}.json`), JSON.stringify({ result, 'source-map-cache': getSourceMapCache() }))
+  }
+  await page.close()
+}
+
+// bundles html-validate's browser build so it can be loaded into a page
+async function bundleHtmlValidate () {
+  const result = await esbuild.build({
+    absWorkingDir: path.join(__dirname, '..'),
+    entryPoints: ['html-validate/browser'],
+    bundle: true,
+    minify: true,
+    format: 'iife',
+    globalName: 'htmlValidate',
+    write: false
   })
+  return result.outputFiles[0].text
 }
 
 // starts one of the sample apps and waits for it to report that it is listening; they all bind the same port, so only one runs at a time
@@ -75,7 +92,7 @@ function startSampleApp ({ command, args, cwd }) {
 // leaves a marker on the window so a later check can tell a client side navigation from a full page load
 const markPage = (page) => page.evaluate(() => { window.singlePageExpressTestMarker = true })
 
-// true only if the page has not been reloaded since markPage was called, which is what proves a link was hijacked
+// true only if the page has not been reloaded since markPage was called
 const pageWasNotReloaded = (page) => page.evaluate(() => window.singlePageExpressTestMarker === true)
 
-module.exports = { browsers, bundleHtmlValidate, markPage, openPage, origin, pageWasNotReloaded, playwright, startSampleApp }
+module.exports = { browsers, bundleHtmlValidate, closePage, markPage, openPage, origin, pageWasNotReloaded, playwright, startSampleApp }

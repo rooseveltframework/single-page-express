@@ -1,10 +1,9 @@
-const { after, before, beforeEach, describe, test } = require('node:test')
+const { after, afterEach, before, beforeEach, describe, test } = require('node:test')
 const assert = require('node:assert/strict')
-const { browsers, bundleHtmlValidate, openPage, playwright } = require('./helpers')
+const { browsers, bundleHtmlValidate, closePage, openPage, playwright } = require('./helpers')
 
 const timeout = 120000
 
-// html-validate is not a dependency of the module, so it gets bundled for the browser the same way a user of single-page-express would bundle it into their own app
 let htmlValidateBundle
 before(async () => { htmlValidateBundle = await bundleHtmlValidate() }, { timeout })
 
@@ -17,11 +16,11 @@ for (const browserName of browsers) {
     after(async () => await browser?.close())
 
     beforeEach(async () => {
-      if (page) await page.close()
       page = await openPage(browser)
       page.consoleLines = []
       page.on('console', message => page.consoleLines.push({ type: message.type(), text: message.text() }))
     })
+    afterEach(async () => await closePage(page))
 
     // renders `markup` through an app built with the given options and returns the validation report the render hooks saw
     const render = (markup, options = {}) => page.evaluate(`(async () => {
@@ -70,7 +69,7 @@ for (const browserName of browsers) {
       })
     })
 
-    // a templating engine that renders through the dom, which most of them do in a browser, hands back every boolean attribute with an empty value; the style rules in `recommended` flag that, and no edit to a template can satisfy them
+    // a templating engine that renders through the dom hands back every boolean attribute with an empty value, which the style rules in `recommended` flag
     describe('the config single-page-express recommends', () => {
       const domRendered = '<div id="app"><p hidden="">dash</p><script src="/x.js" defer=""></script></div>'
       const recommended = '{ htmlValidator: new window.htmlValidate.HtmlValidate(window.singlePageExpress.htmlValidateConfig) }'
@@ -89,7 +88,7 @@ for (const browserName of browsers) {
         assert.deepEqual(page.consoleLines.filter(line => line.text.includes('invalid html')), [])
       })
 
-      // the config is a starting point, not a ceiling: an app spreads it and says whatever it wants on top, including switching one of the two back on
+      // an app can spread the config and switch one of the two rules back on
       test('lets an app add its own rules and override what it turns off', { timeout }, async () => {
         await loadHtmlValidate()
         const ownRules = "{ htmlValidator: new window.htmlValidate.HtmlValidate({ ...window.singlePageExpress.htmlValidateConfig, rules: { ...window.singlePageExpress.htmlValidateConfig.rules, 'attribute-boolean-style': 'error' } }) }"

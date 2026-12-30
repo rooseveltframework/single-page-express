@@ -6,7 +6,7 @@ const templates = require('./public/templates')
 // register the templates with the teddy templating system
 Object.entries(templates).forEach(([name, template]) => teddy.setTemplate(name, template))
 
-// whether the user's system asks for reduced motion, in which case the pages are swapped without animating; single-page-express already skips view transitions for these users, but the css animations below for browsers without view transitions are this app's own to skip
+// whether the user's system asks for reduced motion, in which case the css animations below are skipped; single-page-express skips view transitions for these users itself
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
 // start single-page-express
@@ -101,12 +101,12 @@ window.lastPageId = document.querySelector('body > article').id
 // load the same routes as the express server
 require('./mvc/routes')(app)
 
-// set hovering nav only if js is enabled because the margin of #page-contents needs to be calculated dynamically based on whatever the height of the nav box is
+// fix the nav in place only if js is enabled, since the margin below it has to be calculated from its height
 document.querySelector('nav').style.position = 'fixed'
 document.querySelector('nav').style.top = document.querySelector('nav').offsetTop + 'px'
 document.querySelector('nav').style.width = 'calc(100% - 15px)'
 function setContainerMargin () {
-  // it so #page-contents doesn't overlap the nav
+  // so the page content doesn't overlap the nav
   document.querySelector('body > p').style.marginBottom = `${document.querySelector('nav').offsetHeight + 30}px`
 }
 setContainerMargin()

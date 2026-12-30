@@ -1,6 +1,6 @@
-const { after, before, beforeEach, describe, test } = require('node:test')
+const { after, afterEach, before, beforeEach, describe, test } = require('node:test')
 const assert = require('node:assert/strict')
-const { browsers, openPage, playwright } = require('./helpers')
+const { browsers, closePage, openPage, playwright } = require('./helpers')
 
 const timeout = 60000
 
@@ -13,9 +13,9 @@ for (const browserName of browsers) {
     after(async () => await browser?.close())
 
     beforeEach(async () => {
-      if (page) await page.close()
       page = await openPage(browser)
     })
+    afterEach(async () => await closePage(page))
 
     // runs a function in the page with a fresh app and a log array, and returns whatever it returns
     const run = (fn) => page.evaluate(`(async () => {

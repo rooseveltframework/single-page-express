@@ -36,9 +36,7 @@ for (const sampleApp of sampleApps) {
         beforeEach(async () => {
           if (page) await page.close()
           page = await browser.newPage({ baseURL })
-          // the browser console is only echoed when asked for: these tests deliberately drive paths that log, such as a render with no templating engine, and forwarding all of it buries the test results it is interleaved with
-          //
-          // run with SPE_TEST_CONSOLE=1 to see it when debugging a failure
+          // run with SPE_TEST_CONSOLE=1 to see the browser console when debugging a failure
           if (process.env.SPE_TEST_CONSOLE) page.on('console', message => console.log(message.text()))
         })
 
@@ -52,7 +50,7 @@ for (const sampleApp of sampleApps) {
         }
 
         if (sampleApp.cwd === '.' && sampleApp.args[1] === 'basicFrontendOnly') {
-          // this sample app is served by a static file server, so any navigation the router fails to hijack lands on a 404 rather than a page
+          // any navigation the router fails to hijack lands on a 404
           test('hijacks links to registered routes', { timeout }, async () => {
             for (const href of ['/testlink2', '/test/foo/bar', '/wildcard/something']) {
               assert.equal(await clickLink(href), true, `${href} was not handled client side`)
@@ -182,7 +180,7 @@ for (const sampleApp of sampleApps) {
             test('wraps the dom update in a view transition', { timeout }, async () => {
               await page.goto('/')
               await page.waitForSelector('#homepage')
-              // count the calls single-page-express makes, rather than assume the api is used
+              // count the calls single-page-express makes
               await page.evaluate(() => {
                 window.viewTransitionCount = 0
                 const original = document.startViewTransition.bind(document)

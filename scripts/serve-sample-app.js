@@ -1,27 +1,21 @@
 // serves one of the sample apps in the sampleApps directory; used by the `npm run sample*` scripts
-const { execSync } = require('node:child_process')
+const fs = require('node:fs')
+const http = require('node:http')
 const path = require('node:path')
-const express = require('express')
 
 const port = 3000
 const rootDir = path.join(__dirname, '..')
+const contentTypes = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.map': 'application/json; charset=utf-8' }
 
 // each sample app declares a label for the startup message and which directories to serve statically
 const sampleApps = {
   basicFrontendOnly: {
     label: 'basic frontend-only',
-    staticDirs: [
-      path.join(rootDir, 'sampleApps', 'basicFrontendOnly'),
-      path.join(rootDir, 'dist')
-    ]
+    staticDirs: ['sampleApps/basicFrontendOnly', 'dist']
   },
   basicFrontendOnlyWithTemplating: {
     label: 'basic frontend-only with templating',
-    staticDirs: [
-      path.join(rootDir, 'sampleApps', 'basicFrontendOnlyWithTemplating'),
-      path.join(rootDir, 'dist'),
-      path.join(rootDir, 'node_modules', 'teddy', 'dist')
-    ]
+    staticDirs: ['sampleApps/basicFrontendOnlyWithTemplating', 'dist', 'node_modules/teddy/dist']
   }
 }
 
@@ -32,14 +26,22 @@ if (!sampleApp) {
   process.exit(1)
 }
 
-try {
-  execSync('npm run build', { cwd: rootDir, stdio: 'inherit' })
-  const app = express()
-  for (const staticDir of sampleApp.staticDirs) app.use(express.static(staticDir))
-  app.listen(port, () => {
-    console.log(`\n🎧 single-page-express ${sampleApp.label} sample app server is running on http://localhost:${port}`)
-  })
-} catch (error) {
-  console.error('Failed to start sample app:', error.message)
-  process.exit(1)
+// index the files by url, so only files in the static directories can be requested; the first directory with a given file wins
+const files = new Map()
+for (const staticDir of sampleApp.staticDirs) {
+  for (const file of fs.readdirSync(path.join(rootDir, staticDir))) {
+    const url = file === 'index.html' ? '/' : `/${file}`
+    if (contentTypes[path.extname(file)] && !files.has(url)) files.set(url, path.join(rootDir, staticDir, file))
+  }
 }
+
+http.createServer((req, res) => {
+  const file = files.get(req.url.split('?')[0])
+  if (!file) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found')
+    return
+  }
+  res.writeHead(200, { 'Content-Type': contentTypes[path.extname(file)] }).end(fs.readFileSync(file))
+}).listen(port, () => {
+  console.log(`\n🎧 single-page-express ${sampleApp.label} sample app server is running on http://localhost:${port}`)
+})
