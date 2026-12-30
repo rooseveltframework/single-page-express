@@ -1,8 +1,8 @@
 // behaviors that have to match express for a route shared with the server to work the same in the browser, and the navigation and render bugs found alongside them
-const { after, before, beforeEach, describe, test } = require('node:test')
+const { after, afterEach, before, beforeEach, describe, test } = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { browsers, openPage, origin, playwright } = require('./helpers')
+const { browsers, closePage, openPage, origin, playwright } = require('./helpers')
 
 const timeout = 60000
 
@@ -23,9 +23,9 @@ for (const browserName of browsers) {
     after(async () => await browser?.close())
 
     beforeEach(async () => {
-      if (page) await page.close()
       page = await openPage(browser)
     })
+    afterEach(async () => await closePage(page))
 
     // runs a function in the page with a fresh app whose templates write the model's text into #app, and returns whatever it returns
     const run = (fn) => page.evaluate(`(async () => {
@@ -130,6 +130,19 @@ for (const browserName of browsers) {
           return log
         })
         assert.deepEqual(result, ['john doe', 'bad%E0%A4%A', 'john doe', 'bad%E0%A4%A'])
+      })
+
+      test('an error thrown after an async handler has called next() is logged', { timeout }, async () => {
+        const result = await run(async ({ log, makeApp, wait }) => {
+          console.error = (error) => log.push(error.message)
+          const app = makeApp()
+          app.use(async (req, res, next) => { next(); throw new Error('late') })
+          app.get('/page', (req, res) => {})
+          await app.triggerRoute({ route: '/page' })
+          await wait(20)
+          return log
+        })
+        assert.deepEqual(result, ['late'])
       })
     })
 
@@ -243,6 +256,21 @@ for (const browserName of browsers) {
           })
         ])
       })
+
+      test('the most specific of several cookies with the same name is used', { timeout }, async () => {
+        await page.goto(origin + '/deep/page')
+        await page.addScriptTag({ path: path.join(__dirname, '..', 'dist', 'single-page-express.js') })
+        const result = await run(async ({ makeApp }) => {
+          document.cookie = 'shared=general; path=/'
+          document.cookie = 'shared=specific; path=/deep'
+          const app = makeApp()
+          let cookies
+          app.get('/deep/page', (req, res) => { cookies = req.cookies })
+          await app.triggerRoute({ route: '/deep/page' })
+          return cookies.shared
+        })
+        assert.equal(result, 'specific')
+      })
     })
 
     describe('navigation', () => {
@@ -337,6 +365,33 @@ for (const browserName of browsers) {
         })
         assert.equal(result, true)
       })
+
+      test('a page scrolls to the top even if its route keeps working after it renders', { timeout }, async () => {
+        const result = await run(async ({ makeApp, wait }) => {
+          const app = makeApp({ templatingEngine: { render: () => '<div id="app"><div style="height: 5000px"></div></div>' } })
+          app.get('/one', (req, res) => res.render('page'))
+          app.get('/two', async (req, res) => { res.render('page'); await wait(100) })
+          await app.triggerRoute({ route: '/one' })
+          await wait(50)
+          window.scrollTo(0, 900)
+          await app.triggerRoute({ route: '/two' })
+          await wait(50)
+          return window.scrollY
+        })
+        assert.equal(result, 0)
+      })
+
+      test('calling app.back() twice in a row settles both calls', { timeout }, async () => {
+        const result = await run(async ({ makeApp, wait }) => {
+          const app = makeApp()
+          for (const route of ['/one', '/two', '/three']) {
+            app.get(route, (req, res) => res.render('page'))
+            await app.triggerRoute({ route })
+          }
+          return Promise.race([Promise.all([app.back(), app.back()]), wait(3000).then(() => 'never settled')])
+        })
+        assert.deepEqual(result, [true, true])
+      })
     })
 
     describe('rendering', () => {
@@ -371,6 +426,61 @@ for (const browserName of browsers) {
           return typeof error === 'string' && error.includes('missing')
         })
         assert.equal(result, true)
+      })
+
+      test('an error in a render hook or an invalid selector rejects app.triggerRoute rather than hanging it', { timeout }, async () => {
+        const result = await run(async ({ makeApp, wait }) => {
+          const app = makeApp()
+          app.get('/hook', (req, res) => { res.afterRender = () => { throw new Error('hook failed') }; res.render('page') })
+          app.get('/selector', (req, res) => { res.target = '#1invalid'; res.render('page') })
+          const outcome = (route) => Promise.race([app.triggerRoute({ route }).then(() => 'resolved', error => error.name), wait(3000).then(() => 'never settled')])
+          return [await outcome('/hook'), await outcome('/selector')]
+        })
+        assert.deepEqual(result, ['Error', 'SyntaxError'])
+      })
+
+      test('head tags the browser never loads don\'t hold the page back', { timeout }, async () => {
+        const result = await run(async ({ makeApp, shown, wait }) => {
+          const app = makeApp({ templatingEngine: { render: () => '<html><head><script nomodule src="/legacy.js"></script><link rel="stylesheet"><link rel="stylesheet" href="/off.css" disabled></head><body><div id="app">rendered</div></body></html>' } })
+          app.get('/page', (req, res) => res.render('page'))
+          return Promise.race([app.triggerRoute({ route: '/page' }).then(shown), wait(3000).then(() => 'held back')])
+        })
+        assert.equal(result, 'rendered')
+      })
+
+      test('app.render leaves app.updateDelay alone', { timeout }, async () => {
+        const result = await run(async ({ makeApp }) => {
+          const app = makeApp({ updateDelay: 5 })
+          await app.render('page', {})
+          return app.updateDelay
+        })
+        assert.equal(result, 5)
+      })
+
+      test('a target that can already take focus stays in the tab order and keeps its outline', { timeout }, async () => {
+        const result = await run(async ({ makeApp }) => {
+          document.getElementById('app').innerHTML = '<button id="target">before</button>'
+          const app = makeApp({ defaultTarget: '#target', templatingEngine: { render: () => '<button id="target">after</button>' } })
+          app.get('/page', (req, res) => res.render('page'))
+          await app.triggerRoute({ route: '/page' })
+          return [document.activeElement.id, document.activeElement.tabIndex, document.activeElement.style.outline]
+        })
+        assert.deepEqual(result, ['target', 0, ''])
+      })
+    })
+
+    describe('typo suggestions', () => {
+      test('likely typos are warned about with a suggestion, and nothing else is', { timeout }, async () => {
+        const result = await run(async ({ log, makeApp }) => {
+          console.warn = console.error = (message) => log.push(message)
+          const app = makeApp({ topBarRoutes: undefined, history: 'memroy', somethingOfMyOwn: true })
+          app.get('/about', (req, res) => res.render('pgae'))
+          await app.triggerRoute({ route: '/about', metod: 'get' })
+          await app.triggerRoute({ route: '/abuot' })
+          await app.triggerRoute({ route: '/unrelated' })
+          return log
+        })
+        assert.deepEqual(result.map(message => message.match(/did you mean '(.+)'\?/)?.[1]), ['topbarRoutes', 'memory', 'method', 'page', '/about', undefined])
       })
     })
   })

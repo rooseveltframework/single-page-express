@@ -44,13 +44,13 @@ If this DOM manipulation behavior is undesirable to you, you can supply your own
 #### Basic configuration
 
 - `expressVersion` *[Number]*: Optionally set which version of the Express API to use for route string parsing. Supports values `4` or `5`, given as a number or a string; anything above `5` uses the Express 5 parser. Express 3 and below are not supported. Defaults to `5`.
-- `templatingEngine` *[String]*: Which Express templating system to use. You must include the package in your app and supply the module as an argument to this param. This param is required if you use the default render method and do not supply your own.
+- `templatingEngine` *[Object]*: Which Express templating system to use. You must include the package in your app and supply the module as an argument to this param. This param is required if you use the default render method and do not supply your own.
 - `templates` *[Object]*: Supply an object with keys that are template names and values that are template strings. This param is required if you use the default render method and do not supply your own.
 - `htmlValidator` *[Object]*: Optionally supply an HTML validator to check the markup your templates render. Anything with a `validateStringSync(markup)` or `validateString(markup)` method will do; an [html-validate](https://html-validate.org/) instance is what this was built against, and `singlePageExpress.htmlValidateConfig` is a config for one that accounts for what a templating engine does to your markup. Only relevant if you use the default render method. Default: none.
-- `renderMethod(template, model callback)` *[Function]*: Optionally supply a function to execute when `res.render` is called in your routes. If you do not provide one, a default one will be used that will render your template with your chosen templating engine and make appropriate updates to the DOM. See below for details about what the default render method does specifically and how to customize its behavior.
+- `renderMethod(template, model, callback)` *[Function]*: Optionally supply a function to execute when `res.render` is called in your routes. If you do not provide one, a default one will be used that will render your template with your chosen templating engine and make appropriate updates to the DOM. See below for details about what the default render method does specifically and how to customize its behavior.
 - `disableTopbar` *[Boolean]*: Disable the [top bar](https://buunguyen.github.io/topbar/) loading bar. Default: `false` (the loading bar is enabled by default)
 - `topbarConfig` *[Object]*: Options to supply to [top bar](https://buunguyen.github.io/topbar/) to customize its aesthetics and behavior. See the site's documentation for a list of options.
-- `topBarRoutes` *[Array of Strings]*: Which routes to use [top bar](https://buunguyen.github.io/topbar/) on. Defaults to all if this option is not supplied.
+- `topbarRoutes` *[Array of Strings]*: Which routes to use [top bar](https://buunguyen.github.io/topbar/) on. Defaults to all if this option is not supplied.
 - `topbarDelay` *[Number]*: How long in milliseconds a navigation has to still be working before the [top bar](https://buunguyen.github.io/topbar/) appears at all. A navigation that has its content ready sooner never shows one. Set it to `0` to show the bar the moment a navigation starts. Default: `250`.
 - `alwaysSkipViewTransition` *[Boolean]*: When set to true, if using the default render method, the DOM update will not be wrapped in a `document.startViewTransition()` call, which is useful in improving performance if you're not doing an animation. Default: `false`.
 - `viewTransitionsWithReducedMotion` *[Boolean]*: Wrap DOM updates in view transitions even for a user whose system asks for reduced motion. Only set this if your transitions are fit for them. Default: `false`.
@@ -66,11 +66,11 @@ These constructor params are only relevant if you're not supplying a custom rend
 
 ##### Pre-render
 
-- `beforeEveryRender(params)` *[Function]*: Optionally supply a function to execute just before your template is rendered and written to the DOM. Useful for beginning a CSS transition.
+- `beforeEveryRender(params)` *[Function]*: Optionally supply a function to execute after your template is rendered but just before it is written to the DOM. Useful for beginning a CSS transition.
   - You can also set `res.beforeRender(params)` *[Function]* on a per request basis.
   - The `params` argument contains:
     - `model` *[Object]*: The data model supplied to the template to be rendered.
-    - `doc` *[String]*: The document object created from the template after it is rendered.
+    - `doc` *[Document Object]*: The document object created from the template after it is rendered.
     - `markup` *[String]*: The HTML string that will be written to the page.
     - `targets` *[Array of Strings]*: The list of DOM nodes that will be updated.
     - `htmlValidation` *[Object]*: The report from the `htmlValidator`, if one is supplied; `null` otherwise.
@@ -85,7 +85,7 @@ These constructor params are only relevant if you're not supplying a custom rend
   - You can also set `res.afterRender(params)` *[Function]* on a per request basis.
   - The `params` argument contains:
     - `model` *[Object]*: The data model supplied to the template rendered.
-    - `doc` *[String]*: The document object created from the template after it was rendered.
+    - `doc` *[Document Object]*: The document object created from the template after it was rendered.
     - `markup` *[String]*: The HTML string that was written to the page.
     - `targets` *[Array of Strings]*: The list of DOM nodes that were updated.
 - `postRenderCallbacks` *[Object]*: Optionally supply an object with keys that are template names and values that are functions to execute after that template renders. You can also supply `*` as a key to execute a post-render callback after every template render.
@@ -110,10 +110,9 @@ When you call the constructor, it will return an `app` object.
 - `defaultTargets` *[Array of Strings]*: Optional array of query strings representing elements to target for replacement if such an array is not supplied by `res.target`.
 - `expressVersion` *[Number]*: Which version of the Express API to use for route string parsing sourced from the constructor params.
 - `postRenderCallbacks` *[Object]*: List of callback functions to execute after a render event occurs sourced from the constructor params.
-- `routes` *[Object]*: List of routes registered with `single-page-express`.
-- `routeCallbacks` *[Object]*: List of callback functions executed when a given route is visited.
-- `templates` *[Object]*: List of templates loaded into into `single-page-express` sourced from the constructor params.
-- `templatingEngine` *[String]*: The templating engine module loaded into `single-page-express` sourced from the constructor params.
+- `router` *[Object]*: The router holding every route and piece of middleware registered on the app. See "Router" below.
+- `templates` *[Object]*: List of templates loaded into `single-page-express` sourced from the constructor params.
+- `templatingEngine` *[Object]*: The templating engine module loaded into `single-page-express` sourced from the constructor params.
 - `topbarEnabled` *[Boolean]*: Whether or not the top loading bar is enabled.
 - `topbarRoutes` *[Array of Strings]*: Which routes to use the top loading bar on; defaults to all if this option is not supplied.
 - `updateDelay` *[Number]*: How long to wait before rendering a template sourced from constructor params.
@@ -261,7 +260,7 @@ Likewise all other `req` methods [from the Node.js API](https://nodejs.org/api/h
 - `res.skipViewTransition` *[Boolean]*: If using the default render method, this will prevent DOM updates from being wrapped in `document.startViewTransition()` calls.
 - `res.target` *[String or Array of Strings]*: If using the default render method, use this variable to set a query selector or array of query selectors to determine which DOM node contents will be replaced by your template render's contents. If none is supplied, and neither `app.defaultTarget` nor `app.defaultTargets` is set, then the contents of the `<body>` tag will be replaced with the output of your rendered template.
 - `res.title` *[String]*: If using the default render method, use this variable to set a page title for the new render.
-- `res.updateDelay` *[Number]*: If using the default render method, use this variable to set a delay in milliseconds before the render occurs. If not using the default render method, this property will still allow you to specify a delay before resetting the scroll position.
+- `res.updateDelay` *[Number]*: If using the default render method, use this variable to set a delay in milliseconds before the render occurs.
 - `res.resetScroll` *[Boolean]*: Purges the memory of the scroll position for this route so that scroll position is reset to the top for this page and all its child containers.
 
 #### Methods

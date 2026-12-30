@@ -1,10 +1,10 @@
 // what a navigation does from start to finish: awaiting it, one superseding another, its errors, where it's recorded in the history, which links it captures, and what it does to focus and scrolling
-const { after, before, beforeEach, describe, test } = require('node:test')
+const { after, afterEach, before, beforeEach, describe, test } = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { browsers, openPage, playwright } = require('./helpers')
+const { browsers, closePage, openPage, playwright } = require('./helpers')
 
 const timeout = 60000
 const bundle = path.join(__dirname, '..', 'dist', 'single-page-express.js')
@@ -18,9 +18,9 @@ for (const browserName of browsers) {
     after(async () => await browser?.close())
 
     beforeEach(async () => {
-      if (page) await page.close()
       page = await openPage(browser)
     })
+    afterEach(async () => await closePage(page))
 
     // runs a function in the page with a fresh app whose templates write the model's text into #app, and returns whatever it returns
     const run = (fn, target = page) => target.evaluate(`(async () => {

@@ -222,7 +222,7 @@ How navigations are recorded is set by the `history` param in the constructor:
 - `'memory'`: in a history of the app's own, which leaves the url alone. This suits a page loaded from a file, as in an Electron app, where a url changed by `pushState` names a file that isn't there, so reloading the page would fail, and some browsers refuse `pushState` altogether. A browser that refuses to record a navigation switches the app to this, with a warning.
 - `'none'`: not at all.
 
-`app.back()` and `app.forward()` move through the history in any of these, resolving with `true` once the page moved to has rendered, or `false` if there was nowhere to go. `app.canGoBack()` and `app.canGoForward()` say whether there is, for example to enable or disable back and forward buttons. Either way, a page is asked for again exactly as it was the first time: its route with its query string, and its body.
+`app.back()` and `app.forward()` move through the history in either of the first two, resolving with `true` once the page moved to has rendered, or `false` if there was nowhere to go. `app.canGoBack()` and `app.canGoForward()` say whether there is, for example to enable or disable back and forward buttons. Either way, a page is asked for again exactly as it was the first time: its route with its query string, and its body.
 
 ### Validating your templates
 

@@ -1,3 +1,17 @@
+## 2.3.3
+
+- Changed the standalone builds from UMD to plain scripts that declare the `singlePageExpress` global, so they can no longer be loaded with AMD or `require()`. Use the `.cjs` or `.mjs` builds instead.
+- Fixed `app.triggerRoute` never settling when a render hook throws or a target or focus selector is invalid.
+- Fixed `app.back()` and `app.forward()` never settling when called again before the previous call finishes.
+- Fixed the scroll position not updating when a route keeps working after it renders.
+- Fixed a `nomodule` script, or a stylesheet with no `href` or a `disabled` attribute, in a template's head holding the page back forever.
+- Fixed `app.render` clearing the `updateDelay` constructor param.
+- Fixed errors thrown by an async handler after it calls `next()` being swallowed.
+- Fixed `req.cookies` using the least specific cookie when several share a name.
+- Fixed a render target that can already take focus, such as a button, being removed from the tab order.
+- Fixed the focus outline being removed from elements that can be reached with the keyboard.
+- Updated dependencies.
+
 ## 2.3.2
 
 - Changed `res.render` to hand templates `app.locals` and `res.locals` along with the model, as Express does. The model overrides `res.locals`, which overrides `app.locals`.
