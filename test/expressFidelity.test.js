@@ -473,7 +473,7 @@ for (const browserName of browsers) {
       test('likely typos are warned about with a suggestion, and nothing else is', { timeout }, async () => {
         const result = await run(async ({ log, makeApp }) => {
           console.warn = console.error = (message) => log.push(message)
-          const app = makeApp({ topBarRoutes: undefined, history: 'memroy', somethingOfMyOwn: true })
+          const app = makeApp({ topbarRoutes: undefined, history: 'memroy', somethingOfMyOwn: true })
           app.get('/about', (req, res) => res.render('pgae'))
           await app.triggerRoute({ route: '/about', metod: 'get' })
           await app.triggerRoute({ route: '/abuot' })
