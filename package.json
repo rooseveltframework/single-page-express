@@ -1,7 +1,7 @@
 {
   "name": "single-page-express",
   "description": "📄 A client-side implementation of the Express route API.",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "author": "Roosevelt Framework Team <rooseveltframework@gmail.com>",
   "contributors": [
     {
@@ -75,6 +75,7 @@
     "sample4": "node --run express-complex",
     "express-complex": "cd sampleApps/express-complex && node server.js",
     "build": "node scripts/build.js",
+    "prepack": "npm run build",
     "lint": "standard",
     "lint-fix": "standard --fix",
     "test": "node --run build && node --test",

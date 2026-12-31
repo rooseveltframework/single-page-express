@@ -1,3 +1,7 @@
+## 2.3.4
+
+- Fixed the package being published without the built files in `dist`, which made requiring or importing it fail; `npm pack` and `npm publish` now run the build first, so a publish can't leave them out again.
+
 ## 2.3.3
 
 - Changed the standalone builds from UMD to plain scripts that declare the `singlePageExpress` global, so they can no longer be loaded with AMD or `require()`. Use the `.cjs` or `.mjs` builds instead.
